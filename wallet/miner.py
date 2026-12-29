@@ -23,6 +23,49 @@ import time
 
 GENESIS_DISPLAY = "00000000099973128de7aa365e79c0ef1493fd8f1e7ece02b0d7e3ed18f4d878"
 SEED_KEY = bytes.fromhex(GENESIS_DISPLAY)[::-1]  # uint256 internal order
+MAX_THREADS = 8
+DEFAULT_THERMAL_LIMIT_C = 80.0
+THERMAL_PATHS = ("/sys/class/thermal/thermal_zone0/temp",)
+
+
+def effective_threads(requested, cpu_count=None):
+    """Cap miner threads at the CPU count (Pi/RAK: 4) and MAX_THREADS.
+
+    Oversubscribing RandomX light VMs only adds heat/contention; mining
+    stays opt-in and thread-capped (KAT-2026-018/027)."""
+    cpus = cpu_count if cpu_count is not None else (os.cpu_count() or 1)
+    return max(1, min(MAX_THREADS, int(cpus) or 1, int(requested)))
+
+
+def read_temp_c(paths=THERMAL_PATHS):
+    """SoC temperature in C from sysfs millidegrees, or None if absent."""
+    for path in paths:
+        try:
+            with open(path) as f:
+                return int(f.read().strip()) / 1000.0
+        except (OSError, ValueError):
+            continue
+    return None
+
+
+def backoff_delay(attempt):
+    """Reconnect delay seconds: 5,10,20,40,60,60,... (bounded)."""
+    return min(60, 5 * (2 ** max(0, int(attempt))))
+
+
+def validate_template_key(template):
+    """GBT RandomX contract (KAT-2026-019): if the node sends
+    randomxkey/randomxseedheight they must name the fixed genesis key
+    (display hex) at seed height 0, else fail closed. Absent fields =
+    legacy anchor, hardcoded genesis key applies."""
+    key = template.get("randomxkey")
+    if key is not None and str(key).lower() != GENESIS_DISPLAY:
+        raise MinerError(f"GBT randomxkey mismatch: {key!r} != genesis key; "
+                         "refusing to mine on an unknown seed")
+    seed_h = template.get("randomxseedheight")
+    if seed_h is not None and int(seed_h) != 0:
+        raise MinerError(f"GBT randomxseedheight={seed_h!r} != 0; "
+                         "refusing epoch-seed work")
 
 
 class MinerError(Exception):
@@ -272,10 +315,17 @@ class Miner:
     """rpc(method, params, timeout) -> result (raises on error).
     log(msg), stats(dict) callbacks — called from miner threads."""
 
-    def __init__(self, rpc, address, threads=1, log=None, stats=None):
+    def __init__(self, rpc, address, threads=1, log=None, stats=None,
+                 thermal_limit_c=DEFAULT_THERMAL_LIMIT_C, temp_reader=None,
+                 rx_factory=None, sleep=None):
         self.rpc = rpc
         self.address = address
-        self.threads = max(1, min(8, int(threads)))
+        self.threads_requested = int(threads)
+        self.threads = effective_threads(threads)
+        self.thermal_limit_c = float(thermal_limit_c)
+        self.temp_reader = temp_reader or read_temp_c
+        self.rx_factory = rx_factory or RandomX
+        self._sleep = sleep  # callable(seconds)->True if stopping; tests inject
         self.log = log or (lambda m: None)
         self.stats_cb = stats or (lambda s: None)
         self.stop_event = threading.Event()
@@ -305,23 +355,18 @@ class Miner:
         decode_taproot(self.address)  # validate before anything
         self._check_synced()
         # Fail fast if librandomx missing (probe VM, closed immediately).
-        RandomX().close()
+        self.rx_factory().close()
         self.started_at = time.time()
         self.log(f"Mining to {self.address} with {self.threads} thread(s), "
                  "RandomX light mode, genesis seed.")
         extranonce = 0
         while not self.stop_event.is_set():
-            template = None
-            for attempt in range(13):
-                try:
-                    template = self.rpc("getblocktemplate", [{"rules": ["segwit"]}], 30)
-                    break
-                except Exception as e:
-                    if attempt >= 12:
-                        raise MinerError(f"getblocktemplate failed: {e}")
-                    self.log(f"Template fetch failed ({e}); retrying in 5s")
-                    if self.stop_event.wait(5):
-                        return
+            if not self._wait_thermal():
+                return
+            template = self._fetch_template()
+            if template is None:
+                return
+            validate_template_key(template)
             height = template.get("height")
             if height and height >= 4096 and not getattr(self, "_seed_noted", False):
                 self._seed_noted = True
@@ -349,8 +394,46 @@ class Miner:
             else:
                 self.log(f"❌ Block rejected by katd: {result}")
 
+    def _wait_seconds(self, seconds):
+        if self._sleep is not None:
+            return bool(self._sleep(seconds))
+        return self.stop_event.wait(seconds)
+
+    def _fetch_template(self):
+        """GBT fetch with bounded exponential reconnect backoff.
+        Returns template, or None if stopping; raises after 13 attempts."""
+        for attempt in range(13):
+            try:
+                return self.rpc("getblocktemplate", [{"rules": ["segwit"]}], 30)
+            except Exception as e:
+                if attempt >= 12:
+                    raise MinerError(f"getblocktemplate failed: {e}")
+                delay = backoff_delay(attempt)
+                self.log(f"Template fetch failed ({e}); retrying in {delay}s")
+                if self._wait_seconds(delay):
+                    return None
+
+    def _wait_thermal(self):
+        """Block while SoC temp >= limit (checked every 5s).
+        Returns False if stopping. No sensor = no block (labeled in stats)."""
+        while not self.stop_event.is_set():
+            temp = self.temp_reader()
+            if temp is None or temp < self.thermal_limit_c:
+                return True
+            self.log(f"Thermal limit: {temp:.1f}C >= {self.thermal_limit_c:.0f}C; "
+                     "pausing mining until cool")
+            if self._wait_seconds(5):
+                return False
+        return False
+
     def _grind(self, template, extranonce):
         """Grind one template up to ~30s. Return (block_hex, header) or None."""
+        validate_template_key(template)
+        temp = self.temp_reader()
+        if temp is not None and temp >= self.thermal_limit_c:
+            self.log(f"Thermal limit: {temp:.1f}C >= {self.thermal_limit_c:.0f}C; "
+                     "not starting work on this template")
+            return None
         target = target_from_bits(int(template["bits"], 16))
         block, header0, _ = assemble_block(template, self.address, extranonce)
         # header is first 80 bytes; nonce at offset 76
@@ -363,7 +446,7 @@ class Miner:
         def worker(tid):
             rx = None
             try:
-                rx = RandomX()
+                rx = self.rx_factory()
                 nonce = tid
                 local = 0
                 while not done.is_set() and not self.stop_event.is_set():
@@ -401,14 +484,28 @@ class Miner:
         lp_id = template.get("longpollid")
         if lp_id:
             def longpoll_watch():
-                try:
-                    fresh = self.rpc("getblocktemplate",
-                        [{"rules": ["segwit"], "longpollid": lp_id}], 120)
-                except Exception:
-                    return
-                if (fresh.get("previousblockhash") != template.get("previousblockhash")
-                        or fresh.get("coinbasevalue") != template.get("coinbasevalue")):
-                    done.set()
+                # Re-arm after immaterial wakes so a later tip change is
+                # still caught inside this grind (stale-work guard).
+                cur = lp_id
+                while cur and not done.is_set() and not self.stop_event.is_set():
+                    try:
+                        fresh = self.rpc("getblocktemplate",
+                            [{"rules": ["segwit"], "longpollid": cur}], 120)
+                    except Exception:
+                        return
+                    try:
+                        validate_template_key(fresh)
+                    except MinerError:
+                        done.set()
+                        return
+                    if (fresh.get("previousblockhash") != template.get("previousblockhash")
+                            or fresh.get("coinbasevalue") != template.get("coinbasevalue")):
+                        done.set()
+                        return
+                    nxt = fresh.get("longpollid")
+                    if not nxt or nxt == cur:
+                        return
+                    cur = nxt
             threading.Thread(target=longpoll_watch, daemon=True).start()
         threads = [threading.Thread(target=worker, args=(i,), daemon=True)
                    for i in range(self.threads)]
@@ -416,6 +513,11 @@ class Miner:
             t.start()
         while any(t.is_alive() for t in threads):
             if self.stop_event.is_set():
+                done.set()
+            temp = self.temp_reader()
+            if temp is not None and temp >= self.thermal_limit_c:
+                self.log(f"Thermal limit hit mid-grind: {temp:.1f}C; "
+                         "abandoning stale work until cool")
                 done.set()
             elapsed = max(0.001, time.time() - (self.started_at or time.time()))
             window = max(0.001, time.time() - base_time)
@@ -427,6 +529,8 @@ class Miner:
                 "blocks_found": self.blocks_found,
                 "height": template.get("height"),
                 "bits": template.get("bits"),
+                "temp_c": self.temp_reader(),
+                "threads": self.threads,
             })
             time.sleep(0.5)
         for t in threads:
@@ -441,6 +545,8 @@ class Miner:
             "blocks_found": self.blocks_found,
             "height": template.get("height"),
             "bits": template.get("bits"),
+            "temp_c": self.temp_reader(),
+            "threads": self.threads,
         })
         if "error" in found:
             raise MinerError(found["error"])
