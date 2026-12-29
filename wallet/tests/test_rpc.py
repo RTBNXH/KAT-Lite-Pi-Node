@@ -77,15 +77,27 @@ def main():
         assert "not available" in w.rpc_error_text(e)
     print("json error code OK")
 
-    # 4) Emblem assets exist at expected sizes (PNG header check)
+    # 4) Emblem assets are OPTIONAL (KAT-2026-047 clean clone):
+    # wallet/assets/*.png are not tracked in git, so a clean clone
+    # has none and the wallet falls back to the drawn "K" logo.
+    # Validate PNG headers for any asset that IS present; absence
+    # is a labeled skip, never a crash and never a fake pass.
+    present = []
     for name in ["kat-emblem.png", "kat-emblem-128.png", "kat-emblem-104.png",
                  "kat-emblem-64.png", "kat-emblem-48.png", "kat-emblem-32.png"]:
         path = os.path.join(w.ASSETS_DIR, name)
+        if not os.path.exists(path):
+            continue
+        present.append(name)
         with open(path, "rb") as f:
             assert f.read(8) == b"\x89PNG\r\n\x1a\n", name
     assert os.path.basename(w.LOGO_FILE) == "kat-emblem-104.png"
     assert os.path.basename(w.ICON_FILE) == "kat-emblem.png"
-    print("emblem assets OK")
+    if present:
+        print("emblem assets OK:", ", ".join(present))
+    else:
+        print("emblem assets SKIP (clean clone, asset-optional; "
+              "wallet uses drawn-K fallback)")
     print("ALL RPC TESTS PASS")
 
 
