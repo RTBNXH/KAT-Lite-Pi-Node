@@ -112,6 +112,71 @@ def test_unsynced_refusal():
     print("unsynced refusal OK")
 
 
+
+
+# ---- Phase E (KAT-2026-018/019): threads/thermal/stale/reconnect/GBT key ----
+import tempfile, time as _time
+
+class _FakeRX:
+    def hash(self, data): return b"\xff" * 32  # never meets target
+    def close(self): pass
+
+def test_phase_e():
+    # thread cap: CPU count and hard max
+    assert miner.effective_threads(8, cpu_count=4) == 4
+    assert miner.effective_threads(99, cpu_count=64) == 8
+    assert miner.effective_threads(0, cpu_count=4) == 1
+    assert miner.effective_threads(2, cpu_count=4) == 2
+    # thermal parse
+    with tempfile.NamedTemporaryFile("w", delete=False) as f:
+        f.write("72340\n"); path = f.name
+    assert abs(miner.read_temp_c((path,)) - 72.34) < 1e-9
+    assert miner.read_temp_c(("/nonexistent/temp",)) is None
+    # backoff bounded exponential
+    assert [miner.backoff_delay(i) for i in range(6)] == [5, 10, 20, 40, 60, 60]
+    # GBT randomxkey contract: absent ok, genesis ok, wrong/epoch refused
+    miner.validate_template_key({})
+    miner.validate_template_key({"randomxkey": miner.GENESIS_DISPLAY, "randomxseedheight": 0})
+    for bad in ({"randomxkey": "00" * 32}, {"randomxseedheight": 2048}):
+        try:
+            miner.validate_template_key(bad); raise AssertionError(bad)
+        except miner.MinerError:
+            pass
+    # reconnect: 2 failures then template, delays recorded, no real sleep
+    delays, calls = [], {"n": 0}
+    def flaky(method, params=None, timeout=10):
+        calls["n"] += 1
+        if calls["n"] <= 2: raise ConnectionError("node down")
+        return mock_template()
+    m = miner.Miner(flaky, ADDR, threads=1, sleep=lambda s: delays.append(s) or False,
+                    temp_reader=lambda: None, rx_factory=_FakeRX)
+    assert m._fetch_template()["height"] == 4239 and delays == [5, 10]
+    # thermal: grind refuses to start hot; wait_thermal cools then proceeds
+    hot = miner.Miner(flaky, ADDR, threads=1, temp_reader=lambda: 85.0,
+                      rx_factory=_FakeRX, sleep=lambda s: False)
+    assert hot._grind(mock_template(), 0) is None
+    temps = iter([85.0, 82.0, 70.0])
+    cool = miner.Miner(flaky, ADDR, threads=1, temp_reader=lambda: next(temps),
+                       rx_factory=_FakeRX, sleep=lambda s: False)
+    assert cool._wait_thermal() is True
+    # stale: longpoll prevhash change abandons grind fast; immaterial wake re-arms
+    seq = [dict(mock_template(), longpollid="lp2"),  # same prev/value -> re-arm
+           dict(mock_template(), previousblockhash="11" * 32, longpollid="lp3")]
+    seen = []
+    def lp_rpc(method, params=None, timeout=10):
+        seen.append(params[0].get("longpollid"))
+        return seq.pop(0)
+    tpl = dict(mock_template(), longpollid="lp1")
+    m2 = miner.Miner(lp_rpc, ADDR, threads=1, temp_reader=lambda: 50.0,
+                     rx_factory=_FakeRX)
+    m2.started_at = _time.time()
+    t0 = _time.time()
+    assert m2._grind(tpl, 0) is None
+    assert _time.time() - t0 < 10, "stale grind did not stop promptly"
+    assert seen == ["lp1", "lp2"], seen  # re-armed once, then stale stop
+    print("phase-e thread/thermal/stale/reconnect/GBT-key tests OK")
+
+
 if __name__ == "__main__":
     test_units()
     test_unsynced_refusal()
@@ -121,4 +186,5 @@ if __name__ == "__main__":
         print(f"SKIP mock mine (no librandomx): {e}")
     else:
         test_mock_mine()
+    test_phase_e()
     print("ALL TESTS PASS")
