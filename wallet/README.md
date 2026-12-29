@@ -31,6 +31,12 @@ polls every 5s, balance every 30s, results cached, duplicate polls deduped.
   desktop menu entry, `~/Desktop/KAT-Lite-Wallet.desktop` shortcut,
   autostart on desktop login.
 - `tests/test_miner.py` — offline miner tests (mock template, easy target).
+- Transactions show block time in local timezone (local katd
+  `getblockhash`→`getblock.time`, gateway `/tx` blockTime labeled
+  fallback), signed amount KAT + Katoshi, coinbase maturity
+  (immature <100 conf), faucet/send/receive kinds (KAT-2026-064).
+  Top bar stacks/wraps and the window fits the Pi screen so the full
+  balance/address stay visible at small resolutions (KAT-2026-065).
 
 Local data in `~/.kat-lite-wallet/`: `vault.json` (AES-GCM, mode 600 from
 creation, atomic write + fsync; previous vault kept as `vault.json.bak`),
@@ -139,5 +145,6 @@ python3 tests/test_miner.py   # mock template; real RandomX if librandomx presen
 python3 tests/test_rpc.py     # HTTP500 body parsing, cookie refresh, loading text
 python3 tests/test_wallet_core.py  # vault IO/corrupt/Decimal/confirm/cross-check
 node tests/test_coin_selection.mjs # rare/push/unclassified fail-closed
+node tests/test_activity.mjs       # gateway deltaSat/label/coinbase mapping (064)
 echo '{"cmd":"create","password":"test-fixture-password"}' | node helper.mjs  # throwaway test wallet only
 ```

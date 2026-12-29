@@ -7,6 +7,7 @@ import {
   transferVsize, satToKat,
 } from './lib/kat.mjs';
 import { fetchAllUtxos, Broadcaster, gwGet } from './lib/gateway.mjs';
+import { normalizeActivity, fetchTxTimes } from './lib/activity.mjs';
 
 const readStdin = () => new Promise((res) => {
   let s = ''; process.stdin.on('data', (d) => s += d);
@@ -69,17 +70,16 @@ async function main() {
       case 'activity': { // gateway address activity (read-only, best-effort)
         if (!decodeTaproot(req.address, 'tkat')) throw new Error('BAD_ADDRESS');
         const d = await gwGet(`/address/${encodeURIComponent(req.address)}?utxo_limit=1`);
-        const raw = d.activity || d.transactions || d.history || [];
-        const items = (Array.isArray(raw) ? raw : []).slice(0, 100).map((a) => ({
-          txid: a.txid || a.hash || a.id || '',
-          height: a.height ?? a.blockHeight ?? null,
-          time: a.time ?? a.timestamp ?? a.blockTime ?? null,
-          amountSat: a.amountSat ?? a.netSat ?? a.valueSat ?? a.amount ?? null,
-          direction: a.direction || a.type || '',
-          confirmations: a.confirmations ?? null,
-        }));
+        // KAT-2026-064: live items carry deltaSat/label/coinbase and
+        // no time; normalizeActivity maps the real fields. The GUI
+        // enriches block time from local katd, then 'tx_times'.
+        const items = normalizeActivity(d.activity || d.transactions || d.history || []);
         out({ ok: true, activity: items, indexerHeight: d.indexerHeight ?? null });
         break;
+      }
+      case 'tx_times': { // gateway /tx blockTime fallback (labeled in GUI)
+        const times = await fetchTxTimes(req.txids, gwGet);
+        out({ ok: true, times, source: 'gateway' }); break;
       }
       case 'status': { // gateway chain status (read-only)
         const d = await gwGet('/status').catch(() => null);

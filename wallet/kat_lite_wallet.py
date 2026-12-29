@@ -183,8 +183,14 @@ class App(tk.Tk):
             self.iconphoto(True, self._icon_img)
         except Exception:
             pass  # emblem missing: window still opens, top bar falls back to K
-        self.geometry("980x640")
-        self.minsize(860, 560)
+        # KAT-2026-065: fit the actual Pi screen; fixed 980x640 /
+        # min 860x560 clipped balance+address on smaller displays.
+        _w, _h, _mw, _mh = wallet_core.window_size(
+            self.winfo_screenwidth(), self.winfo_screenheight())
+        self.geometry(f"{_w}x{_h}")
+        self.minsize(_mw, _mh)
+        self._block_time_cache = {}
+        self._topbar_stacked = None
         self.configure(bg=BG)
         self.events = queue.Queue()
         self.address = None
@@ -249,37 +255,79 @@ class App(tk.Tk):
         st.configure("TCombobox", font=(FONT, 10), padding=4)
 
     def _build_topbar(self):
+        # KAT-2026-065: grid with a weighted address column, wrapping
+        # labels, and a balance that stacks under the address on
+        # narrow windows — pack() clipped both ends of the balance.
         top = tk.Frame(self, bg=TOP, highlightbackground=LINE, highlightthickness=1)
         top.pack(fill="x")
+        self._topbar = top
+        top.grid_columnconfigure(1, weight=1)
         try:
-            # Panther emblem (104px asset shown at 52px via subsample).
             self._logo_img = tk.PhotoImage(file=LOGO_FILE).subsample(2, 2)
             tk.Label(top, image=self._logo_img, bg=TOP,
-                     borderwidth=0).pack(side="left", padx=(14, 6), pady=8)
+                     borderwidth=0).grid(row=0, column=0, rowspan=2,
+                                         padx=(14, 6), pady=8, sticky="nw")
         except Exception:
             logo = tk.Canvas(top, width=52, height=52, bg=TOP, highlightthickness=0)
             logo.create_oval(4, 4, 48, 48, fill="#16181c", outline="")
             logo.create_text(26, 27, text="K", fill="white", font=(FONT, 24, "bold"))
-            logo.pack(side="left", padx=(14, 6), pady=8)
-        left = tk.Frame(top, bg=TOP); left.pack(side="left", pady=8)
+            logo.grid(row=0, column=0, rowspan=2, padx=(14, 6), pady=8, sticky="nw")
+        left = tk.Frame(top, bg=TOP)
+        left.grid(row=0, column=1, pady=8, sticky="ew")
         tk.Label(left, text="Your wallet:  (TESTNET — mainnet not live, no market)",
                  bg=TOP, fg=MUTED, font=(FONT, 9)).pack(anchor="w")
         self.top_addr = tk.StringVar(value="(no wallet unlocked — Overview tab)")
-        tk.Label(left, textvariable=self.top_addr, bg=TOP, fg=TEXT,
-                 font=(FONT, 11, "bold")).pack(anchor="w")
+        self._addr_label = tk.Label(left, textvariable=self.top_addr, bg=TOP,
+                                    fg=TEXT, font=(FONT, 11, "bold"),
+                                    justify="left", anchor="w")
+        self._addr_label.pack(anchor="w", fill="x")
         copy = tk.Label(left, text="Copy address", bg=TOP, fg=ACCENT,
                         font=(FONT, 9), cursor="hand2")
         copy.pack(anchor="w")
         copy.bind("<Button-1>", lambda e: self.copy_address())
-        right = tk.Frame(top, bg=TOP); right.pack(side="right", padx=18, pady=8)
-        tk.Label(right, text="Total balance", bg=TOP, fg=MUTED,
-                 font=(FONT, 9)).pack(anchor="e")
+        right = tk.Frame(top, bg=TOP)
+        self._balance_frame = right
+        right.grid(row=0, column=2, padx=18, pady=8, sticky="e")
+        self._balance_caption = tk.Label(right, text="Total balance", bg=TOP,
+                                         fg=MUTED, font=(FONT, 9))
+        self._balance_caption.pack(anchor="e")
         self.top_balance = tk.StringVar(value="— KAT")
-        tk.Label(right, textvariable=self.top_balance, bg=TOP, fg=TEXT,
-                 font=(FONT, 18, "bold")).pack(anchor="e")
+        self._balance_label = tk.Label(right, textvariable=self.top_balance,
+                                       bg=TOP, fg=TEXT, font=(FONT, 18, "bold"),
+                                       justify="right", anchor="e")
+        self._balance_label.pack(anchor="e")
+        top.bind("<Configure>", self._on_topbar_configure)
+
+    def _on_topbar_configure(self, event):
+        lay = wallet_core.topbar_layout(event.width)
+        self._addr_label.configure(wraplength=lay["address_wrap"])
+        self._balance_label.configure(
+            wraplength=lay["balance_wrap"],
+            font=(FONT, lay["balance_font"], "bold"))
+        if lay["stacked"] != self._topbar_stacked:
+            self._topbar_stacked = lay["stacked"]
+            if lay["stacked"]:
+                self._balance_frame.grid(row=1, column=1, padx=0, pady=(0, 8),
+                                         sticky="w")
+                self._balance_caption.pack_configure(anchor="w")
+                self._balance_label.pack_configure(anchor="w")
+                self._balance_label.configure(justify="left", anchor="w")
+            else:
+                self._balance_frame.grid(row=0, column=2, padx=18, pady=8,
+                                         sticky="e")
+                self._balance_caption.pack_configure(anchor="e")
+                self._balance_label.pack_configure(anchor="e")
+                self._balance_label.configure(justify="right", anchor="e")
+        if hasattr(self, "sidebar"):
+            self.sidebar.configure(width=lay["sidebar_width"])
+        for var_label in ("ov_balance_label", "ov_recent_label"):
+            if hasattr(self, var_label):
+                getattr(self, var_label).configure(
+                    wraplength=max(280, event.width - 260))
 
     def _build_sidebar(self, parent):
         side = tk.Frame(parent, bg=SIDE, width=170)
+        self.sidebar = side
         side.pack(side="left", fill="y", padx=(10, 0), pady=10)
         side.pack_propagate(False)
         self.nav_btns = {}
@@ -489,8 +537,10 @@ class App(tk.Tk):
         tk.Label(f, text="Overview", bg=PANEL, fg=TEXT,
                  font=(FONT, 16, "bold")).pack(anchor="w", padx=18, pady=(14, 4))
         self.ov_balance = tk.StringVar(value="Unlock a wallet to see balance (local katd).")
-        tk.Label(f, textvariable=self.ov_balance, bg=PANEL, fg=TEXT,
-                 font=(FONT, 11), wraplength=720, justify="left").pack(anchor="w", padx=18, pady=4)
+        self.ov_balance_label = tk.Label(
+            f, textvariable=self.ov_balance, bg=PANEL, fg=TEXT,
+            font=(FONT, 11), wraplength=720, justify="left")
+        self.ov_balance_label.pack(anchor="w", padx=18, pady=4)
         self.ov_node = tk.StringVar(value="Node: checking…")
         tk.Label(f, textvariable=self.ov_node, bg=PANEL, fg=MUTED,
                  font=(FONT, 10), wraplength=720, justify="left").pack(anchor="w", padx=18, pady=2)
@@ -508,8 +558,10 @@ class App(tk.Tk):
         tk.Label(f, text="Recent activity", bg=PANEL, fg=TEXT,
                  font=(FONT, 12, "bold")).pack(anchor="w", padx=18, pady=(10, 4))
         self.ov_recent = tk.StringVar(value="(none yet)")
-        tk.Label(f, textvariable=self.ov_recent, bg=PANEL, fg=MUTED,
-                 font=(FONT, 9), justify="left", wraplength=720).pack(anchor="w", padx=18)
+        self.ov_recent_label = tk.Label(
+            f, textvariable=self.ov_recent, bg=PANEL, fg=MUTED,
+            font=(FONT, 9), justify="left", wraplength=720)
+        self.ov_recent_label.pack(anchor="w", padx=18)
 
     def _poll_balance_now(self):
         if not self.address:
@@ -824,54 +876,86 @@ class App(tk.Tk):
     def _panel_transactions(self, f):
         tk.Label(f, text="Transactions", bg=PANEL, fg=TEXT,
                  font=(FONT, 16, "bold")).pack(anchor="w", padx=18, pady=(14, 4))
+        tk.Label(f, text="Block time in your local timezone (local katd; "
+                         "gateway-labeled fallback). Amounts signed, KAT + Katoshi.",
+                 bg=PANEL, fg=MUTED, font=(FONT, 9)).pack(anchor="w", padx=18)
         cols = ("time", "type", "amount", "height", "txid")
-        self.tx_tree = ttk.Treeview(f, columns=cols, show="headings", height=14)
-        for c, w, t in [("time", 150, "Time"), ("type", 130, "Type"),
-                        ("amount", 130, "Amount (KAT)"), ("height", 80, "Height"),
-                        ("txid", 300, "TxID")]:
-            self.tx_tree.heading(c, text=t); self.tx_tree.column(c, width=w)
-        self.tx_tree.pack(fill="both", expand=True, padx=18, pady=8)
-        ttk.Button(f, text="Refresh (gateway)", command=self._refresh_transactions
+        wrap = tk.Frame(f, bg=PANEL)
+        wrap.pack(fill="both", expand=True, padx=18, pady=8)
+        self.tx_tree = ttk.Treeview(wrap, columns=cols, show="headings", height=14)
+        for c, w, t in [("time", 205, "Time (local)"), ("type", 215, "Type"),
+                        ("amount", 335, "Amount (KAT · Katoshi)"),
+                        ("height", 95, "Height"), ("txid", 300, "TxID")]:
+            self.tx_tree.heading(c, text=t)
+            self.tx_tree.column(c, width=w, minwidth=70, stretch=False)
+        xscroll = ttk.Scrollbar(wrap, orient="horizontal",
+                                command=self.tx_tree.xview)
+        self.tx_tree.configure(xscrollcommand=xscroll.set)
+        self.tx_tree.pack(fill="both", expand=True)
+        xscroll.pack(fill="x")
+        ttk.Button(f, text="Refresh", command=self._refresh_transactions
                    ).pack(anchor="w", padx=18, pady=6)
 
-    def _tx_rows(self, gateway_items):
-        rows, seen = [], set()
-        for a in gateway_items or []:
-            txid = a.get("txid") or ""
-            seen.add(txid)
-            t = a.get("time")
-            when = time.strftime("%d %b %Y %H:%M", time.localtime(t)) if t else "—"
-            amt = a.get("amountSat")
-            rows.append((when, a.get("direction") or "gateway",
-                         f"{amt/1e8:.8f}" if isinstance(amt, (int, float)) else "—",
-                         a.get("height") if a.get("height") is not None else "—", txid))
-        for s in self.sent_log:
-            if s.get("txid") in seen:
-                continue
-            rows.append((time.strftime("%d %b %Y %H:%M", time.localtime(s.get("time", 0))),
-                         s.get("direction", "sent"),
-                         f"-{s.get('amountSat', 0)/1e8:.8f}", "—", s.get("txid", "")))
-        return rows
+    def _local_block_time(self, height):
+        """Block timestamp from local katd (getblockhash -> getblock).
+        Cached by height; raises on RPC failure so the caller falls
+        back to labeled gateway time. No txindex needed: height is
+        known from gateway activity / scantxoutset."""
+        if height in self._block_time_cache:
+            return self._block_time_cache[height]
+        block_hash = rpc("getblockhash", [height], 5)
+        block = rpc("getblock", [block_hash, 1], 5)
+        t = block.get("time") if isinstance(block, dict) else None
+        if not isinstance(t, int):
+            raise RpcError("getblock returned no time")
+        self._block_time_cache[height] = t
+        return t
+
+    def _tx_history_work(self, addr, gateway=True):
+        """Worker: gateway activity (deltaSat/label/coinbase) merged
+        with local scantxoutset rows; times from local katd first,
+        gateway /tx blockTime labeled fallback (KAT-2026-064)."""
+        items, tip = [], None
+        if gateway:
+            r = call_helper({"cmd": "activity", "address": addr}, 30)
+            if r.get("ok"):
+                items = wallet_core.normalize_activity(r.get("activity"))
+                tip = r.get("indexerHeight")
+        local_height = None
+        try:
+            utxos, _total, local_height = local_utxos(addr)
+            items = wallet_core.merge_local_utxo_rows(items, utxos)
+        except Exception:
+            pass  # gateway rows still render; local merge is additive
+        wallet_core.enrich_times(items, block_time_fn=self._local_block_time)
+        missing = [i["txid"] for i in items if not i.get("time")]
+        if missing and gateway:
+            r = call_helper({"cmd": "tx_times", "txids": missing}, 60)
+            times = r.get("times") if r.get("ok") else {}
+            wallet_core.enrich_times(
+                items, tx_time_fn=lambda txid: (times or {}).get(txid))
+        node_blocks = (self.node_cache or {}).get("blocks")
+        tip = max([h for h in (tip, local_height, node_blocks)
+                   if isinstance(h, int)] or [None])
+        return wallet_core.build_tx_rows(items, self.sent_log, tip)
 
     def _refresh_transactions(self, local_only=False):
-        def render(gateway_items):
-            rows = self._tx_rows(gateway_items)
+        def render(rows):
             if hasattr(self, "tx_tree"):
                 self.tx_tree.delete(*self.tx_tree.get_children())
                 for r in rows[:100]:
                     self.tx_tree.insert("", "end", values=r)
             if hasattr(self, "ov_recent"):
                 self.ov_recent.set("\n".join(
-                    f"{r[0]}  {r[1]}  {r[2]} KAT  {r[4][:16]}…" for r in rows[:5])
-                    or "(none yet)")
-        if local_only or not self.address:
-            render([])
+                    f"{r[0]}  ·  {r[1]}  ·  {r[2]}  ·  {r[4][:16]}…"
+                    for r in rows[:5]) or "(none yet)")
+        if not self.address:
+            render(wallet_core.build_tx_rows([], self.sent_log))
             return
         addr = self.address
-        def done(r):
-            render(r.get("activity") if r.get("ok") else [])
         self._run_async("activity",
-            lambda: call_helper({"cmd": "activity", "address": addr}, 30), done)
+                        lambda: self._tx_history_work(addr, gateway=not local_only),
+                        lambda rows: render(rows if isinstance(rows, list) else []))
 
     # ---------- Contacts ----------
     def _panel_contacts(self, f):
