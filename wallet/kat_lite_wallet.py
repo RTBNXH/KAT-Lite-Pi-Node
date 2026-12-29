@@ -23,11 +23,13 @@ import time
 import urllib.error
 import urllib.request
 import tkinter as tk
+from decimal import Decimal
 from tkinter import ttk, messagebox, simpledialog
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import gateways as gateways_mod
 import miner as miner_mod
+import wallet_core
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 HELPER = os.path.join(APP_DIR, "helper.mjs")
@@ -89,7 +91,7 @@ def _rpc_once(method, params, timeout):
         # "Loading block index…") — surface that, not "HTTP Error 500".
         raw = e.read() if hasattr(e, "read") else b""
         try:
-            err = (json.loads(raw) or {}).get("error") or {}
+            err = (json.loads(raw, parse_float=Decimal) or {}).get("error") or {}
         except Exception:
             err = {}
         if isinstance(err, dict) and err.get("message"):
@@ -100,7 +102,7 @@ def _rpc_once(method, params, timeout):
         raise RpcError(f"katd RPC HTTP {e.code}: "
                        f"{raw.decode('utf-8', 'replace').strip()[:200] or e.reason}",
                        e.code) from None
-    d = json.loads(raw)
+    d = json.loads(raw, parse_float=Decimal)  # money never via float
     if d.get("error"):
         err = d["error"]
         if isinstance(err, dict):
@@ -150,13 +152,24 @@ def load_json(path, default):
         return default
 
 
-def save_json(path, data, mode=0o600):
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = path + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump(data, f, indent=1)
-    os.chmod(tmp, mode)
-    os.replace(tmp, path)
+def save_json(path, data, mode=0o600, backup=False):
+    # KAT-2026-029: tmp created 0600 before any bytes written, fsync,
+    # atomic replace, dir fsync (wallet_core.save_json_atomic).
+    wallet_core.save_json_atomic(path, data, mode=mode, backup=backup)
+
+
+def format_kat(sat):
+    sat = int(sat)
+    sign = "-" if sat < 0 else ""
+    sat = abs(sat)
+    return f"{sign}{sat // 100_000_000}.{sat % 100_000_000:08d}"
+
+
+def local_utxos(address, rpc_fn=None):
+    """Local katd UTXO set for address via scantxoutset (KAT-2026-007).
+    Returns (utxos, total_sat, height); raises on any RPC/parse error."""
+    result = (rpc_fn or rpc)("scantxoutset", ["start", [f"addr({address})"]], 30)
+    return wallet_core.parse_scantxoutset(result)
 
 
 class App(tk.Tk):
@@ -412,12 +425,26 @@ class App(tk.Tk):
             self.ov_node.set(txt.split("\n")[0] if out.get("ok") else txt)
         self._miner_refresh_labels()
 
+    def _balance_work(self, addr):
+        # KAT-2026-007: balance from the LOCAL katd UTXO set first
+        # (scantxoutset) — gateway1 down must not hide the balance.
+        # Gateway is only a labeled fallback when katd is unreachable.
+        try:
+            utxos, total_sat, height = local_utxos(addr)
+            return {"ok": True, "source": "local katd", "balanceSat": total_sat,
+                    "utxos": len(utxos), "height": height}
+        except Exception as e:
+            r = call_helper({"cmd": "balance", "address": addr}, 30)
+            if r.get("ok"):
+                r = dict(r, source="gateway (katd unreachable: %s)"
+                         % rpc_error_text(e)[:80])
+            return r
+
     def _poll_balance(self):
         if self.address:
             addr = self.address
-            self._run_async("balance",
-                lambda: call_helper({"cmd": "balance", "address": addr}, 30),
-                self._on_balance)
+            self._run_async("balance", lambda: self._balance_work(addr),
+                            self._on_balance)
         self.after(30000, self._poll_balance)
 
     def _poll_gateways(self):
@@ -441,10 +468,19 @@ class App(tk.Tk):
     def _on_balance(self, r):
         if r.get("ok"):
             self.balance_cache = r
-            self.top_balance.set(f"{float(r['balanceKat']):.8f} KAT")
-            self.ov_balance.set(
-                f"Balance {r['balanceKat']} KAT · spendable {r['spendableKat']} · "
-                f"UTXOs {r['utxos']} · gateway height {r.get('indexerHeight')}")
+            if "balanceSat" in r:  # local katd (integer Katoshi, no float)
+                self.top_balance.set(f"{format_kat(r['balanceSat'])} KAT")
+                self.ov_balance.set(
+                    f"Balance {format_kat(r['balanceSat'])} KAT · UTXOs {r['utxos']} · "
+                    f"height {r.get('height')} · source: {r.get('source')} "
+                    f"(spendable is decided at send time by local + "
+                    f"classification cross-check)")
+            else:  # labeled gateway fallback
+                self.top_balance.set(f"{r['balanceKat']} KAT")
+                self.ov_balance.set(
+                    f"Balance {r['balanceKat']} KAT · spendable {r['spendableKat']} · "
+                    f"UTXOs {r['utxos']} · gateway height {r.get('indexerHeight')} · "
+                    f"source: {r.get('source', 'gateway')}")
         else:
             self.ov_balance.set("Balance check failed: " + r.get("error", "?"))
 
@@ -452,7 +488,7 @@ class App(tk.Tk):
     def _panel_overview(self, f):
         tk.Label(f, text="Overview", bg=PANEL, fg=TEXT,
                  font=(FONT, 16, "bold")).pack(anchor="w", padx=18, pady=(14, 4))
-        self.ov_balance = tk.StringVar(value="Unlock a wallet to see balance (gateway).")
+        self.ov_balance = tk.StringVar(value="Unlock a wallet to see balance (local katd).")
         tk.Label(f, textvariable=self.ov_balance, bg=PANEL, fg=TEXT,
                  font=(FONT, 11), wraplength=720, justify="left").pack(anchor="w", padx=18, pady=4)
         self.ov_node = tk.StringVar(value="Node: checking…")
@@ -478,37 +514,64 @@ class App(tk.Tk):
     def _poll_balance_now(self):
         if not self.address:
             messagebox.showwarning("Balance", "Unlock a wallet first."); return
-        self.ov_balance.set("Checking gateway…")
+        self.ov_balance.set("Checking local katd…")
         addr = self.address
-        self._run_async("balance",
-            lambda: call_helper({"cmd": "balance", "address": addr}, 30),
-            self._on_balance)
+        self._run_async("balance", lambda: self._balance_work(addr),
+                        self._on_balance)
 
     # ---------- wallet create/import/unlock ----------
-    def _ask_password(self, title, confirm=False):
-        pw = simpledialog.askstring(title, "Wallet password (min 8 chars):", show="*")
+    def _ask_password(self, title, confirm=False, new=False):
+        # KAT-2026-029: new vaults require >= 12 chars; unlocking an
+        # existing vault is not policy-checked (old passwords still work).
+        prompt = ("New wallet password (min %d chars):"
+                  % wallet_core.MIN_NEW_PASSWORD_LEN) if new else "Wallet password:"
+        pw = simpledialog.askstring(title, prompt, show="*")
         if not pw:
             return None
-        if len(pw) < 8:
-            messagebox.showerror(title, "Password too short (min 8)."); return None
+        if new and not wallet_core.new_password_ok(pw):
+            messagebox.showerror(title, "Password too short (min %d chars "
+                                 "for a new wallet)."
+                                 % wallet_core.MIN_NEW_PASSWORD_LEN)
+            return None
         if confirm and pw != simpledialog.askstring(title, "Repeat password:", show="*"):
             messagebox.showerror(title, "Passwords do not match."); return None
         return pw
 
-    def _save_vault(self, vault, address):
-        if os.path.exists(VAULT_FILE) and not messagebox.askyesno(
-                "Vault exists", "A vault already exists. Overwrite it? Old wallet "
-                "will be lost unless you have its seed backed up."):
+    def _vault_precheck(self):
+        """True if create/import may proceed. Corrupt vault = hard stop
+        (never overwritten); existing vault needs explicit overwrite OK."""
+        try:
+            existing = wallet_core.load_vault_file(VAULT_FILE)
+        except wallet_core.VaultCorruptError as e:
+            messagebox.showerror("Vault corrupt — hard stop", str(e))
             return False
-        save_json(VAULT_FILE, vault)
+        if existing is not None and not messagebox.askyesno(
+                "Vault exists", "A vault already exists. Overwrite it? The old "
+                "vault is kept as vault.json.bak, and the old wallet is lost "
+                "unless you have its seed backed up."):
+            return False
+        return True
+
+    def _save_vault(self, vault, address):
+        try:
+            wallet_core.load_vault_file(VAULT_FILE)  # corrupt => refuse
+        except wallet_core.VaultCorruptError as e:
+            messagebox.showerror("Vault corrupt — hard stop", str(e))
+            return False
+        save_json(VAULT_FILE, vault, backup=True)
         self._set_address(address)
         return True
 
     def _load_vault(self):
-        if not os.path.exists(VAULT_FILE):
+        try:
+            vault = wallet_core.load_vault_file(VAULT_FILE)
+        except wallet_core.VaultCorruptError as e:
+            messagebox.showerror("Vault corrupt — hard stop", str(e))
+            return None
+        if vault is None:
             messagebox.showwarning("Vault", "No vault yet — Create or Import first.")
             return None
-        return load_json(VAULT_FILE, None)
+        return vault
 
     def _set_address(self, address):
         self.address = address
@@ -525,14 +588,16 @@ class App(tk.Tk):
             messagebox.showwarning("Copy", "Unlock a wallet first.")
 
     def create_wallet(self):
-        pw = self._ask_password("Create wallet", confirm=True)
-        if not pw:
+        # Spec onboarding (KAT-2026-029): words shown ONCE -> "I've saved
+        # these" -> words disappear -> confirm exactly 3 random positions
+        # -> password + confirm -> vault saved, straight in. Nothing is
+        # saved before the confirmation passes.
+        if not self._vault_precheck():
             return
         def done(r):
             if not r.get("ok"):
                 messagebox.showerror("Create", r.get("error", "failed")); return
-            if not self._save_vault(r["vault"], r["address"]):
-                return
+            words = r["mnemonic"].split()
             win = tk.Toplevel(self); win.title("WRITE DOWN YOUR SEED — shown once")
             win.grab_set(); win.configure(bg=PANEL)
             tk.Label(win, text="⚠ TESTNET seed — shown ONCE. Write on paper.\n"
@@ -540,15 +605,50 @@ class App(tk.Tk):
                      bg=PANEL, fg=RED, font=(FONT, 10, "bold")).pack(padx=14, pady=10)
             t = tk.Text(win, height=3, width=64, wrap="word", font=(FONT, 11))
             t.insert("end", r["mnemonic"]); t.config(state="disabled"); t.pack(padx=14)
-            ttk.Button(win, text="I wrote it down — close",
-                       command=win.destroy).pack(pady=10)
-        self._run_async("wallet", lambda: call_helper({"cmd": "create", "password": pw}), done)
+            def saved():
+                win.destroy()  # words disappear before confirmation
+                positions = wallet_core.confirmation_positions(len(words))
+                answers = {}
+                for pos in positions:
+                    typed = simpledialog.askstring(
+                        "Confirm seed",
+                        f"Type word #{pos + 1} of {len(words)}:", show="*")
+                    if typed is None:
+                        messagebox.showwarning(
+                            "Create cancelled",
+                            "Confirmation cancelled — no wallet was saved.")
+                        return
+                    answers[pos] = typed
+                if not wallet_core.check_confirmation(words, positions, answers):
+                    messagebox.showerror(
+                        "Confirm seed",
+                        "Words do not match — no wallet was saved. "
+                        "Create again and write the words down carefully.")
+                    return
+                pw = self._ask_password("Create wallet", confirm=True, new=True)
+                if not pw:
+                    return
+                def vault_done(vr):
+                    if not vr.get("ok"):
+                        messagebox.showerror("Create", vr.get("error", "failed")); return
+                    self._save_vault(vr["vault"], vr["address"])
+                self._run_async("wallet", lambda: call_helper(
+                    {"cmd": "import", "mnemonic": r["mnemonic"], "password": pw}),
+                    vault_done)
+            ttk.Button(win, text="I've saved these",
+                       command=saved).pack(pady=10)
+        self._run_async("wallet", lambda: call_helper({"cmd": "generate"}), done)
 
     def import_wallet(self):
-        seed = simpledialog.askstring("Import seed", "12/24-word seed phrase (testnet):")
+        if not self._vault_precheck():
+            return
+        # Masked import (KAT-2026-029): seed entry is not echoed.
+        seed = simpledialog.askstring(
+            "Import seed", "12/24-word seed phrase (testnet, hidden as you type):",
+            show="*")
         if not seed:
             return
-        pw = self._ask_password("Import wallet", confirm=True)
+        pw = self._ask_password("Import wallet", confirm=True, new=True)
         if not pw:
             return
         def done(r):
@@ -577,8 +677,10 @@ class App(tk.Tk):
     def _panel_send(self, f):
         tk.Label(f, text="Send KAT (testnet)", bg=PANEL, fg=TEXT,
                  font=(FONT, 16, "bold")).pack(anchor="w", padx=18, pady=(14, 4))
-        tk.Label(f, text="Signed locally, broadcast via gateway. Protected "
-                         "inscription/rune UTXOs are excluded automatically.",
+        tk.Label(f, text="Signed locally, broadcast via your local katd "
+                         "(gateway witness gate retained). Protected "
+                         "inscription/rune/rare-sat/unclassified UTXOs are "
+                         "excluded by local cross-check, fail-closed.",
                  bg=PANEL, fg=MUTED, font=(FONT, 9)).pack(anchor="w", padx=18)
         grid = tk.Frame(f, bg=PANEL); grid.pack(anchor="w", padx=18, pady=14)
         tk.Label(grid, text="Contact:", bg=PANEL, fg=TEXT, font=(FONT, 10)).grid(row=0, column=0, sticky="e", pady=4)
@@ -610,10 +712,11 @@ class App(tk.Tk):
             return
         dest = self.send_to.get().strip()
         try:
-            amount_sat = int(round(float(self.send_amt.get()) * 1e8))
-            fee_rate = float(self.send_fee.get() or "1")
-        except ValueError:
-            messagebox.showerror("Send", "Amount/fee must be numbers."); return
+            # Decimal-only amount parsing (KAT-2026-029): no float money.
+            amount_sat = wallet_core.parse_amount_sat(self.send_amt.get())
+            fee_rate = wallet_core.parse_fee_rate(self.send_fee.get() or "1")
+        except ValueError as e:
+            messagebox.showerror("Send", str(e)); return
         try:
             miner_mod.decode_taproot(dest)
         except Exception as e:
@@ -647,16 +750,17 @@ class App(tk.Tk):
                 + "\n\nNo transaction was signed or broadcast.")
             return
         if not messagebox.askyesno("Confirm send (TESTNET)",
-                f"Send {amount_sat/1e8:.8f} KAT\nto {dest}\nfee rate {fee_rate} Katoshi/vB?\n\n"
-                "This broadcasts a real testnet transaction."):
+                f"Send {format_kat(amount_sat)} KAT\nto {dest}\nfee rate {fee_rate} Katoshi/vB?\n\n"
+                "Signed locally, broadcast via your local katd. "
+                "This is a real testnet transaction."):
             return
         pw = self._ask_password("Sign send")
         if not pw:
             return
-        self.send_result.set("Signing + broadcasting…")
+        self.send_result.set("Signing + broadcasting via local katd…")
         def done(r):
             if r.get("ok"):
-                self.send_result.set(f"✅ Sent. txid: {r['txid']}\nfee {r['feeSat']} Katoshi · "
+                self.send_result.set(f"✅ Sent via local katd. txid: {r['txid']}\nfee {r['feeSat']} Katoshi · "
                                      f"change {r['changeSat']} Katoshi · vsize {r['vsize']}")
                 self.sent_log.insert(0, {"txid": r["txid"], "to": dest,
                     "amountSat": amount_sat, "feeSat": r["feeSat"],
@@ -667,9 +771,54 @@ class App(tk.Tk):
                 self._poll_balance_now()
             else:
                 self.send_result.set("❌ Send failed: " + r.get("error", "?"))
-        self._run_async("send", lambda: call_helper(
-            {"cmd": "send", "password": pw, "vault": vault, "destination": dest,
-             "amountSat": amount_sat, "feeRateSatPerVb": fee_rate}), done)
+        self._run_async("send", lambda: self._send_local(
+            vault, pw, dest, amount_sat, fee_rate), done)
+
+    def _send_local(self, vault, pw, dest, amount_sat, fee_rate):
+        """KAT-2026-007/015 send path (worker thread; witness gate has
+        already passed in send()): local katd UTXO set ∩ gateway-
+        classified UTXOs (rare/push/unclassified/flag-stripped excluded
+        locally, fail-closed) -> helper signs -> local katd
+        sendrawtransaction. No gateway broadcast fallback: if katd
+        cannot broadcast, the signed tx is reported NOT broadcast."""
+        unlock = call_helper({"cmd": "unlock", "password": pw, "vault": vault})
+        if not unlock.get("ok"):
+            return unlock
+        address = unlock["address"]
+        try:
+            local, _total, height = local_utxos(address)
+        except Exception as e:
+            return {"ok": False, "error": "local katd UTXO scan failed (%s) — "
+                    "nothing signed or broadcast. Start katd (Node tab) and retry."
+                    % rpc_error_text(e)}
+        classified = call_helper({"cmd": "utxos", "address": address}, 30)
+        if not classified.get("ok"):
+            return {"ok": False, "error": "gateway classification unavailable (%s) — "
+                    "fail-closed, nothing signed or broadcast."
+                    % classified.get("error", "?")}
+        spendable, excluded = wallet_core.spendable_local_utxos(
+            local, classified.get("utxos"), chain_height=height)
+        signed = call_helper(
+            {"cmd": "sign", "password": pw, "vault": vault,
+             "destination": dest, "amountSat": amount_sat,
+             "feeRateSatPerVb": str(fee_rate), "utxos": spendable})
+        if not signed.get("ok"):
+            signed = dict(signed)
+            signed["error"] = (signed.get("error", "?")
+                + f" [local UTXOs {len(local)}, spendable after "
+                  f"classification cross-check {len(spendable)}, "
+                  f"excluded {excluded}]")
+            return signed
+        try:
+            txid = rpc("sendrawtransaction", [signed["txHex"]], 30)
+        except Exception as e:
+            return {"ok": False, "error": "signed (txid %s) but local katd "
+                    "broadcast failed: %s — NOT broadcast via gateway. "
+                    "Check katd sync/peers and retry."
+                    % (signed.get("txid"), rpc_error_text(e))}
+        return {"ok": True, "txid": txid or signed["txid"],
+                "feeSat": signed["feeSat"], "changeSat": signed["changeSat"],
+                "vsize": signed["vsize"]}
 
     # ---------- Transactions ----------
     def _panel_transactions(self, f):

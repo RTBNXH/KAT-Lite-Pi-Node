@@ -504,15 +504,31 @@ export async function buildInscribe({ signer, inputs, contentType = 'text/plain;
 
 // ---------- coin selection (protected-UTXO exclusion) ----------
 function nonEmpty(v) { return Array.isArray(v) ? v.length > 0 : v && typeof v === 'object' ? Object.keys(v).length > 0 : !!v; }
+// KAT-2026-015: rare-sat-only, push-envelope and unclassified UTXOs are
+// protected exactly like inscribed ones, and classification evidence is
+// required — a flag-stripped gateway response (no hasClassified, no
+// protected/spendable booleans) fails closed, never spendable.
+export function hasClassificationEvidence(u) {
+  return !!u && (u.hasClassified === true
+    || (typeof u.protected === 'boolean' && typeof u.spendable === 'boolean'));
+}
 export function utxoProtected(u) {
   if (!u || typeof u !== 'object') return true;
   if (!/^[0-9a-f]{64}$/.test(u.txid || '') || !Number.isInteger(u.vout) || u.vout < 0
       || !Number.isSafeInteger(u.valueSat) || u.valueSat <= 0) return true;
+  if (!hasClassificationEvidence(u)) return true;
+  if (u.hasClassified === false || u.classified === false
+      || u.protectionUnknown === true) return true;
   if (u.protected || u.inscribed || u.locked || u.domain || u.isDomain || u.katDomain
       || u.unclassified || u.classification === 'unclassified' || u.spendable === false
       || u.spendableAsPlainKat === false) return true;
+  if (u.pushEnvelope === true || u.push_envelope === true
+      || u.hasPushEnvelope === true || u.rareSatOnly === true
+      || u.isRareSat === true) return true;
   if (nonEmpty(u.inscriptions) || nonEmpty(u.inscriptionIds) || nonEmpty(u.runeBalances)
-      || nonEmpty(u.runes) || nonEmpty(u.balances)) return true;
+      || nonEmpty(u.runes) || nonEmpty(u.balances) || nonEmpty(u.domains)
+      || nonEmpty(u.rareSat) || nonEmpty(u.rareSats) || nonEmpty(u.rare_sat)
+      || nonEmpty(u.pushEnvelopes) || nonEmpty(u.envelopes)) return true;
   return !!(u.coinbase && !((u.confirmations || 0) > 100));
 }
 export function utxoDepth(u) {
