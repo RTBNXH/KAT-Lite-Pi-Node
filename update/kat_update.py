@@ -20,6 +20,7 @@ DEFAULT_CONFIG = {
     "official_repo_url": "",              # supplied later; never invented
     "manifest_url": "",                   # https://…/kat-release-manifest.json
     "channel": "stable",
+    "surface": "pi-node",                 # manifest surface this client accepts (071)
     "check_interval_hours": 24,
     "network": "kat-testnet",
     "platform": "",                       # auto-detect when empty
@@ -147,6 +148,37 @@ class ReleaseManifest:
             raise UpdateError("package_sha256 must be 64 hex chars")
         if not isinstance(data["platforms"], list) or not data["platforms"]:
             raise UpdateError("platforms must be a non-empty list")
+        # KAT-2026-071 schema 2: surface/commit/rollback/expiry. Legacy
+        # schema-1/absent manifests still accepted (deployed flow), but any
+        # schema-2 field present is validated; schema>2 is refused.
+        schema = data.get("schema", 1)
+        if schema not in (1, 2):
+            raise UpdateError(f"unsupported manifest schema {schema!r}")
+        if schema == 2:
+            if data.get("surface") not in ("pi-node", "tv", "portable",
+                    "extension", "desktop", "wallet"):
+                raise UpdateError("schema2: unknown surface")
+            if not re.fullmatch(r"[0-9a-f]{40}", str(data.get("commit", ""))):
+                raise UpdateError("schema2: commit must be 40-hex")
+            if data.get("channel") not in ("stable", "beta"):
+                raise UpdateError("schema2: channel must be stable|beta")
+            ia, ea = data.get("issued_at"), data.get("expires_at")
+            if not (isinstance(ia, int) and isinstance(ea, int) and ea > ia):
+                raise UpdateError("schema2: issued_at/expires_at ints, expires>issued")
+            rb = data.get("rollback")
+            if not isinstance(rb, dict):
+                raise UpdateError("schema2: rollback object required")
+            parse_version(rb.get("version", ""))
+            if not isinstance(rb.get("notes"), str) or len(rb["notes"]) > 1000:
+                raise UpdateError("schema2: rollback.notes plain text <=1000")
+            if (rb.get("package_url") is None) != (rb.get("package_sha256") is None):
+                raise UpdateError("schema2: rollback url/sha256 both or neither")
+            if rb.get("package_url") is not None and not (
+                    str(rb["package_url"]).startswith("https://")
+                    and re.fullmatch(r"[0-9a-f]{64}", str(rb["package_sha256"]))):
+                raise UpdateError("schema2: rollback package https + 64-hex")
+            if len(str(data.get("release_notes", ""))) > 2000:
+                raise UpdateError("schema2: release_notes <=2000 chars")
         self.data = data
     @property
     def version(self): return self.data["version"]
@@ -161,7 +193,11 @@ class ReleaseManifest:
                 "consensus_critical": d["classification"] == "consensus",
                 "migrations": d["migrations"], "release_notes": d["release_notes"],
                 "operator_action_required": d["operator_action_required"],
-                "platforms": d["platforms"], "network": d["network"]}
+                "platforms": d["platforms"], "network": d["network"],
+                "schema": d.get("schema", 1), "surface": d.get("surface"),
+                "commit": d.get("commit"),
+                "rollback_version": (d.get("rollback") or {}).get("version"),
+                "auto_install": False, "requires_explicit_approval": True}
 
 # ---------- SignatureVerifier ----------
 class SignatureVerifier:
@@ -248,6 +284,12 @@ class ReleaseChecker:
         SignatureVerifier(self.cfg).verify_manifest(manifest)
         if manifest.data["channel"] != self.cfg.get("channel", "stable"):
             return None, f"channel {manifest.data['channel']} != {self.cfg['channel']}"
+        # 071: surface + expiry gates (schema2 manifests; legacy has neither)
+        msurf = manifest.data.get("surface")
+        if msurf and msurf != self.cfg.get("surface", "pi-node"):
+            return None, f"surface {msurf} != {self.cfg.get('surface', 'pi-node')}"
+        if manifest.data.get("expires_at") and now() > manifest.data["expires_at"]:
+            return None, "manifest expired — rejected (stale notice replay)"
         current = detect_current_version(self.cfg)
         if parse_version(manifest.version) <= parse_version(current):
             return None, f"up to date ({current} >= {manifest.version})"
