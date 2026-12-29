@@ -4,7 +4,11 @@ chain=test
 server=1
 listen=1
 txindex=1
-dnsseed=1
+# DNS seed: NOT live yet (KAT-2026-028/056). seed.8ie8ieengine.xyz does
+# not exist; dnsseed stays 0 until Ivan creates it with A records for
+# >=2 public P2P seeds in distinct failure domains + a fresh crawler.
+# Enabling it before then only clears vSeeds on failure (Phase 2 part 1).
+dnsseed=0
 fixedseeds=0
 discover=0
 upnp=0
@@ -16,5 +20,15 @@ port=19333
 rpcbind=127.0.0.1
 rpcallowip=127.0.0.1
 rpcport=19332
+# Bootstrap P2P seeds (KAT-2026-028): exactly ONE public P2P seed
+# exists today (AWS anchor; name + IP below are the SAME box, not two
+# seeds). A second public seed in another failure domain is Ivan-gated
+# (port-forward 19333 to a RAK + DDNS, or a second cloud seed).
 addnode=testnet-seed.8ie8ieengine.xyz:19333
+# addnode=3.143.3.104:19333
+# gateway2/3.8ie8ieengine.xyz are HTTP witnesses via Cloudflare Tunnel
+# — NOT P2P seeds; never addnode them. LAN-only RAK peers (same home
+# network only; uncomment only on Ivan's LAN):
+# addnode=192.168.1.160:19333
+# addnode=192.168.1.223:19333
 v2transport=0

@@ -26,6 +26,10 @@ Phase A remediation (KAT-2026-008/011/022, Pi side):
   (value_transfer_authorized=False with a named block reason).
   kat_lite_wallet.send() re-probes fresh and blocks on False.
 
+Phase 2 Sybil/eclipse (2026-12-29): value transfer additionally
+requires peer-diversity ok on every gateway (wallet/peer_diversity.py);
+missing/eclipse-risk diversity blocks fail-closed.
+
 Primary (AWS) is unsigned; gateway2/3 are RAK Pi witnesses with
 pinned Ed25519 pubkeys and DEGRADED PARITY indexers (441 vs 944
 inscriptions at last check) — labeled, never complete.
@@ -41,6 +45,15 @@ import re
 import time
 import urllib.error
 import urllib.request
+
+try:
+    import peer_diversity as _pd
+except ImportError:  # package-style import fallback
+    from wallet import peer_diversity as _pd  # type: ignore
+
+BOOTSTRAP_SEEDS = _pd.BOOTSTRAP_SEEDS
+DNS_SEED_PLAN = _pd.DNS_SEED_PLAN
+evaluate_diversity = _pd.evaluate_diversity
 
 GENESIS = "00000000099973128de7aa365e79c0ef1493fd8f1e7ece02b0d7e3ed18f4d878"
 
@@ -339,6 +352,11 @@ def normalize_status(gateway, s):
         "height": height, "best_hash": best_hash.lower(),
         "genesis_hash": genesis.lower(),
         "peers": peers,
+        # Phase 2 Sybil/eclipse: diversity summary from gateway
+        # getpeerinfo; verdict recomputed locally, never trusted.
+        "peer_diversity": s.get("peerDiversity"),
+        "diversity_verdict": _pd.evaluate_diversity(s.get("peerDiversity"))[0],
+        "diversity_reasons": _pd.evaluate_diversity(s.get("peerDiversity"))[1],
         "indexer_height": indexer_height, "indexer_lag": lag,
         "inscriptions": inscriptions,
         "source": ("gateway1 (primary, unsigned)" if gateway["primary"]
@@ -446,6 +464,16 @@ def _value_block_reason(probes, primary, state_name, now_sec):
             return "%s same-height hash != primary" % p.get("id")
     if state_name != "agree":
         return "gateways not in agreement (%s)" % state_name
+    # Phase 2 Sybil/eclipse gate (fail-closed): every gateway's node
+    # must show peer diversity — distinct netgroups, direction
+    # diversity, ASN diversity when known. Missing diversity data
+    # (gateway pre-v2.2) is UNKNOWN and blocks exactly like an
+    # eclipse-risk verdict; peer count alone never authorizes.
+    for p in probes:
+        verdict, reasons = _pd.evaluate_diversity(p.get("peer_diversity"))
+        if verdict != "ok":
+            return ("%s peer diversity %s — eclipse check failed: %s"
+                    % (p.get("id"), verdict.upper(), "; ".join(reasons)))
     return None
 
 

@@ -66,8 +66,14 @@ for _g in G.GATEWAYS:
 gw1, gw2, gw3 = TEST_GATEWAYS
 
 
+DIVERSITY_OK = {"v": 1, "total": 3, "inbound": 1, "outbound": 2,
+                "distinctGroups": 3, "largestGroup": 1, "asnKnown": False,
+                "distinctAsns": None, "seedSources": 1, "verdict": "ok"}
+
+
 def status(height=4676, best=HASH, peers=3, lag=0, chain="test", **over):
     s = {"chain": chain, "height": height, "bestHash": best, "peers": peers,
+         "peerDiversity": dict(DIVERSITY_OK),
          "genesisHash": G.GENESIS,
          "indexerHeight": height - lag if type(height) is int else 4676,
          "inscriptionCount": 944}
@@ -414,5 +420,46 @@ t("send() blocks with named reason, no sign/broadcast on block",
   and "sendrawtransaction" in send_src)  # local broadcast, gate first
 t("wallet RPC fetch also carries explicit UA",
   '"User-Agent": gateways_mod.USER_AGENT' in wallet_src)
+
+# --- Phase 2 Sybil/eclipse diversity gate (fail-closed) ---
+import peer_diversity as PD  # noqa: E402
+
+_eclipse = dict(DIVERSITY_OK, total=8, inbound=0, outbound=8,
+                distinctGroups=1, largestGroup=8)
+state = G.probe_all(all_routes(s2=status(4676, peerDiversity=_eclipse)),
+                    gateways=TEST_GATEWAYS, now_sec=NOW)
+t("8-peer single-/16 eclipse blocks value despite count+witness",
+  state["value_transfer_authorized"] is False
+  and "peer diversity ECLIPSE-RISK" in state["value_transfer_block_reason"])
+_asn = dict(DIVERSITY_OK, total=4, inbound=0, outbound=4, distinctGroups=4,
+            largestGroup=1, asnKnown=True, distinctAsns=1)
+state = G.probe_all(all_routes(s1=status(4676, peerDiversity=_asn)),
+                    gateways=TEST_GATEWAYS, now_sec=NOW)
+t("/16-spread single-ASN eclipse blocks value",
+  state["value_transfer_authorized"] is False
+  and "one ASN" in state["value_transfer_block_reason"])
+_s = status(4676); del _s["peerDiversity"]
+state = G.probe_all(all_routes(s3=_s), gateways=TEST_GATEWAYS, now_sec=NOW)
+t("missing diversity (pre-v2.2 gateway) UNKNOWN blocks value",
+  state["value_transfer_authorized"] is False
+  and "peer diversity UNKNOWN" in state["value_transfer_block_reason"])
+_forged = dict(_eclipse, verdict="ok")
+state = G.probe_all(all_routes(s2=status(4676, peerDiversity=_forged)),
+                    gateways=TEST_GATEWAYS, now_sec=NOW)
+t("forged verdict string ignored — recomputed from numbers",
+  state["value_transfer_authorized"] is False)
+t("summarize: RAK 2-peer anchor+LAN ok, asn unverified + single-seed warnings",
+  PD.summarize_peers([{"addr": "3.143.3.104:19333", "inbound": False},
+                      {"addr": "192.168.1.223:19333", "inbound": True}])["verdict"] == "ok")
+t("summarize: seed role inbound-diverse ok without outbound",
+  PD.summarize_peers([{"addr": "1.2.3.4:19333", "inbound": True},
+                      {"addr": "5.6.7.8:19333", "inbound": True},
+                      {"addr": "9.10.11.12:19333", "inbound": True}])["verdict"] == "ok")
+t("summarize: getpeerinfo unavailable = unknown",
+  PD.summarize_peers(None)["verdict"] == "unknown")
+t("bootstrap config: 1 public P2P source, gw2/3 HTTP not P2P, DNS stub not live",
+  PD.PUBLIC_P2P_SEED_SOURCES == 1 and PD.DNS_SEED_PLAN["live"] is False
+  and all(e["kind"] != "p2p" for e in PD.BOOTSTRAP_SEEDS
+          if "gateway2" in e["host"] or "gateway3" in e["host"]))
 
 print("\n%d gateway tests passed" % N)
