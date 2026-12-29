@@ -2,7 +2,7 @@
 
 Bytecoin-style lite wallet for the Raspberry Pi KAT nodes: top bar with the
 panther emblem logo (`assets/kat-emblem*.png`, also window/app/desktop icon),
-wallet address + copy, total balance; left sidebar **Overview / Send KAT /
+wallet address + copy, total balance; left sidebar **Overview / Assets / Send /
 Transactions / Contacts / Node / Miner**; bottom status bar with sync state,
 top block height and time. Mainnet is not live and KAT has no market — never
 send real funds to these addresses.
@@ -23,7 +23,7 @@ polls every 5s, balance every 30s, results cached, duplicate polls deduped.
   3-position seed confirmation, local-RPC/classification UTXO cross-check.
 - `lib/kat.mjs`, `lib/gateway.mjs`, `lib/bip39-english.txt` — clean-room
   BIP39/32/86/340/341 signing, AES-GCM vault, protected-UTXO exclusion
-  (inscription/rune/domain/rare-sat/push-envelope/unclassified,
+  (Katordinal/KatRune/domain/rare-sat/push-envelope/unclassified,
   classification evidence required — flag-stripped fails closed).
 - `assets/kat-emblem*.png` — panther emblem: top-bar logo, window icon,
   hicolor app icon, desktop shortcut + autostart `Icon=`.
@@ -69,11 +69,28 @@ katd autostarts via systemd.
   confirmation passes. Import entry is masked. Balance/UTXOs come from
   the **local katd UTXO set** (`scantxoutset`); the gateway is only a
   labeled fallback when katd is unreachable.
-- **Send KAT** — pick a contact or paste `tkat1p…`, amount (Decimal-parsed
+- **Assets** — inventory cards for **KAT, KATRUNES, Katordinals, KATLAS
+  plots, Characters, Domains (.kat/.kom/.rom/.8ie)**, derived only from
+  the local katd UTXO set ∩ gateway classification for the same
+  outpoints. Missing local/classification data, unclassified UTXOs, or
+  unrecognized asset shapes show **UNKNOWN** (counts become lower
+  bounds), never a fake zero. KatRune amounts show raw units with
+  divisibility UNKNOWN when classification carries no divisibility.
+  Protected/UNKNOWN UTXOs are listed as warnings. (Display rename only:
+  gateway JSON fields `runes`/`runeBalances`/`runeId` and protocol
+  encoding are unchanged.)
+- **Send** — pick an **asset** first (KAT / KATRUNES / Katordinals /
+  KATLAS plots / Characters / Domains), then a contact or paste
+  `tkat1p…`, amount in KAT (1 KAT = 100,000,000 Katoshi, Decimal-parsed
   to integer Katoshi), fee rate (default 1 Katoshi/vB, ~10 for fast),
-  confirm, password to sign. Spendable UTXOs = local katd UTXO set ∩
+  confirm, password to sign. Only plain KAT has a verified signing path
+  in this wallet: selecting any other asset — or supplying a PSBT —
+  blocks **fail-closed** before the witness probe/password/signing,
+  because no verified KatRune/Katordinal/KATLAS/character/domain
+  transfer or PSBT builder exists here yet; protected UTXOs stay
+  untouched. Spendable UTXOs = local katd UTXO set ∩
   gateway-classified UTXOs with explicit classification evidence and no
-  protection flag (inscription/rune/domain/rare-sat/push-envelope/
+  protection flag (Katordinal/KatRune/domain/rare-sat/push-envelope/
   unclassified excluded locally, fail-closed). Signs locally and
   broadcasts via **local katd `sendrawtransaction`** — no gateway
   broadcast fallback. Before confirm/signing, Send fresh-probes all three
@@ -131,8 +148,13 @@ with the fresh cookie). Do not restart katd again while it is loading.
   reconstructed/unproven against live source, though Pi sync + mining
   are proven against the live chain.
 - Single address per wallet (BIP86 account 0 index 0), no
-  inscription/rune sending (protected UTXOs excluded, never spent),
-  no fee estimation beyond typed Katoshi/vB.
+  Katordinal/KatRune/KATLAS/character/domain sending yet (selector
+  present, transfers block fail-closed; protected UTXOs excluded,
+  never spent), no PSBT signing, no fee estimation beyond typed
+  Katoshi/vB. Asset inventory is display-only and UNKNOWN-labeled
+  when classification is incomplete. **Hardware verification (HV)
+  pending:** the Assets/Send selector build has not yet been run on
+  a physical Pi — offline tests only.
 - Losing seed + password = losing the wallet. Testnet coins only.
 
 ## Offline tests (no network, no broadcast)
@@ -144,6 +166,7 @@ python3 tests/test_gateways.py  # mock gateway list, no network
 python3 tests/test_miner.py   # mock template; real RandomX if librandomx present
 python3 tests/test_rpc.py     # HTTP500 body parsing, cookie refresh, loading text
 python3 tests/test_wallet_core.py  # vault IO/corrupt/Decimal/confirm/cross-check
+python3 tests/test_assets.py       # KATRUNES inventory cards/UNKNOWN/selector fail-closed
 node tests/test_coin_selection.mjs # rare/push/unclassified fail-closed
 node tests/test_activity.mjs       # gateway deltaSat/label/coinbase mapping (064)
 echo '{"cmd":"create","password":"test-fixture-password"}' | node helper.mjs  # throwaway test wallet only
