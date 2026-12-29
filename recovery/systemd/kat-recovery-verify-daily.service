@@ -1,0 +1,9 @@
+[Unit]
+Description=Verify current KAT snapshot checksums
+
+[Service]
+Type=oneshot
+User=__KAT_USER__
+ExecStart=/usr/bin/python3 __KAT_INSTALL_DIR__/kat_recovery.py --config __KAT_INSTALL_DIR__/config.json verify
+Nice=10
+IOSchedulingClass=idle

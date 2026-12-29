@@ -1,0 +1,13 @@
+[Unit]
+Description=KAT snapshot startup verification (fallback report)
+After=local-fs.target
+Before=katd.service
+
+[Service]
+Type=oneshot
+User=__KAT_USER__
+ExecStart=/usr/bin/python3 __KAT_INSTALL_DIR__/kat_recovery.py --config __KAT_INSTALL_DIR__/config.json startup-check
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

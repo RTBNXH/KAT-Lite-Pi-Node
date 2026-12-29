@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily KAT snapshot integrity verification
+
+[Timer]
+Unit=kat-recovery-verify-daily.service
+OnCalendar=daily
+Persistent=true
+RandomizedDelaySec=1800
+
+[Install]
+WantedBy=timers.target

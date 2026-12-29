@@ -1,0 +1,15 @@
+[Unit]
+Description=KAT automated recovery state machine (Phase 2)
+After=network-online.target katd.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=__KAT_USER__
+ExecStart=/usr/bin/python3 __KAT_INSTALL_DIR__/kat_recovery_phase2.py --config __KAT_INSTALL_DIR__/config.json recover --max-peer-attempts 8
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=900
+
+[Install]
+WantedBy=multi-user.target

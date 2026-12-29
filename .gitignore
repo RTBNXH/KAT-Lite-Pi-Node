@@ -1,0 +1,38 @@
+# Secrets / wallet material — NEVER commit
+*.cookie
+.cookie
+vault.json
+**/.kat-lite-wallet/
+**/.kat/
+contacts.json
+sent-log.json
+config.json
+*.pem
+*.key
+id_rsa*
+id_ed25519*
+.env
+*.env
+*secret*
+*seed*.txt
+*mnemonic*
+# Node data / snapshots / staging
+snapshots/
+chain-backup-*/
+kat-node-versions/
+update-staging/
+*.part
+.kat-bootstrap-cache.json
+recovery-metrics.json
+recovery-state.json
+update-state.json
+update-notification.json
+# Binaries ship via GitHub Releases, not git
+node/katd/katd
+node/katd/kat-cli
+*.tar.gz
+*.zip
+# Python / OS
+__pycache__/
+*.pyc
+.DS_Store

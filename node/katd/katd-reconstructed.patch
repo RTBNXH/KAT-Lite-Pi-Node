@@ -1,0 +1,1080 @@
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 41577b2..08a0fd4 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -165,6 +165,7 @@ add_library(bitcoin_common STATIC EXCLUDE_FROM_ALL
+   policy/feerate.cpp
+   policy/policy.cpp
+   pow.cpp
++  randomx_pow.cpp
+   protocol.cpp
+   psbt.cpp
+   rpc/rawtransaction_util.cpp
+@@ -178,8 +179,18 @@ add_library(bitcoin_common STATIC EXCLUDE_FROM_ALL
+   script/signingprovider.cpp
+   script/solver.cpp
+ )
++# KAT: RandomX (vendored via depends or RANDOMX_ROOT prefix)
++find_path(RANDOMX_INCLUDE_DIR randomx.h HINTS $ENV{RANDOMX_ROOT}/include ${CMAKE_PREFIX_PATH} PATH_SUFFIXES include)
++find_library(RANDOMX_LIBRARY NAMES randomx HINTS $ENV{RANDOMX_ROOT}/lib ${CMAKE_PREFIX_PATH} PATH_SUFFIXES lib)
++if(NOT RANDOMX_INCLUDE_DIR OR NOT RANDOMX_LIBRARY)
++  message(FATAL_ERROR "RandomX not found: set RANDOMX_ROOT to a prefix with include/randomx.h and lib/librandomx.a")
++endif()
++add_library(RandomX::randomx STATIC IMPORTED GLOBAL)
++set_target_properties(RandomX::randomx PROPERTIES IMPORTED_LOCATION ${RANDOMX_LIBRARY} INTERFACE_INCLUDE_DIRECTORIES ${RANDOMX_INCLUDE_DIR})
++
+ target_link_libraries(bitcoin_common
+   PRIVATE
++    RandomX::randomx
+     core_interface
+     bitcoin_consensus
+     bitcoin_util
+diff --git a/src/chainparamsbase.cpp b/src/chainparamsbase.cpp
+index 060d519..f11b426 100644
+--- a/src/chainparamsbase.cpp
++++ b/src/chainparamsbase.cpp
+@@ -43,7 +43,7 @@ std::unique_ptr<CBaseChainParams> CreateBaseChainParams(const ChainType chain)
+     case ChainType::MAIN:
+         return std::make_unique<CBaseChainParams>("", 8332);
+     case ChainType::TESTNET:
+-        return std::make_unique<CBaseChainParams>("testnet3", 18332);
++        return std::make_unique<CBaseChainParams>("testnet3", 19332);
+     case ChainType::TESTNET4:
+         return std::make_unique<CBaseChainParams>("testnet4", 48332);
+     case ChainType::SIGNET:
+diff --git a/src/consensus/params.h b/src/consensus/params.h
+index dd29b94..60d757e 100644
+--- a/src/consensus/params.h
++++ b/src/consensus/params.h
+@@ -74,6 +74,18 @@ struct BIP9Deployment {
+ struct Params {
+     uint256 hashGenesisBlock;
+     int nSubsidyHalvingInterval;
++    /** KAT premine D13-C: tranches of nPremineTrancheAmount at heights
++     * interval, 2*interval, ..., nPremineTranches*interval, paid to a
++     * locked Taproot script (see validation.cpp). */
++    int nPremineTrancheInterval{17280};
++    int nPremineTranches{120};
++    int64_t nPremineTrancheAmount{1750}; // in whole KAT
++    bool IsPremineTrancheHeight(int nHeight) const
++    {
++        return nHeight > 0 && nPremineTrancheInterval > 0 &&
++               nHeight % nPremineTrancheInterval == 0 &&
++               nHeight / nPremineTrancheInterval <= nPremineTranches;
++    }
+     /**
+      * Hashes of blocks that
+      * - are known to be consensus valid, and
+diff --git a/src/kernel/chainparams.cpp b/src/kernel/chainparams.cpp
+index ac3fc9e..da3871a 100644
+--- a/src/kernel/chainparams.cpp
++++ b/src/kernel/chainparams.cpp
+@@ -72,8 +72,8 @@ static CBlock CreateGenesisBlock(const char* pszTimestamp, const CScript& genesi
+  */
+ static CBlock CreateGenesisBlock(uint32_t nTime, uint32_t nNonce, uint32_t nBits, int32_t nVersion, const CAmount& genesisReward)
+ {
+-    const char* pszTimestamp = "The Times 03/Jan/2009 Chancellor on brink of second bailout for banks";
+-    const CScript genesisOutputScript = CScript() << "04678afdb0fe5548271967f1a67130b7105cd6a828e03909a67962e0ea1f61deb649f6bc3f4cef38c4f35504e51ec112de5c384df7ba0b8d578a4c702b6bf11d5f"_hex << OP_CHECKSIG;
++    const char* pszTimestamp = "29/Nov/2026 \xe2\x80\x94 Next Hustle since 1997, one man built his own chain, no permission asked.";
++    const CScript genesisOutputScript = CScript() << "04436bb384b3bf16838350ce7cb12616c136acc0ad430d395082c4fdc3bea2c03d5f6a29db04c8fbd7ff2c634d6c6d33c93aa593ddb736878983de8506f57e737b"_hex << OP_CHECKSIG;
+     return CreateGenesisBlock(pszTimestamp, genesisOutputScript, nTime, nNonce, nBits, nVersion, genesisReward);
+ }
+ 
+@@ -134,10 +134,10 @@ public:
+         m_assumed_blockchain_size = 720;
+         m_assumed_chain_state_size = 14;
+ 
+-        genesis = CreateGenesisBlock(1231006505, 2083236893, 0x1d00ffff, 1, 50 * COIN);
++        genesis = CreateGenesisBlock(1795937460, 3940592228, 0x1d00ffff, 1, 125 * COIN / 10);
+         consensus.hashGenesisBlock = genesis.GetHash();
+-        assert(consensus.hashGenesisBlock == uint256{"000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f"});
+-        assert(genesis.hashMerkleRoot == uint256{"4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b"});
++        assert(consensus.hashGenesisBlock == uint256{"00000000099973128de7aa365e79c0ef1493fd8f1e7ece02b0d7e3ed18f4d878"});
++        assert(genesis.hashMerkleRoot == uint256{"ce616b2af3384345925d6a7ad42f304888da902199000c2ef69a294446d7fa46"});
+ 
+         // Note that of those which support the service bits prefix, most only support a subset of
+         // possible options.
+@@ -145,14 +145,12 @@ public:
+         // service bits we want, but we should get them updated to support all service bits wanted by any
+         // release ASAP to avoid it where possible.
+         vSeeds.emplace_back("seed.bitcoin.sipa.be."); // Pieter Wuille, only supports x1, x5, x9, and xd
+-        vSeeds.emplace_back("dnsseed.bluematt.me."); // Matt Corallo, only supports x9
+         vSeeds.emplace_back("dnsseed.bitcoin.dashjr-list-of-p2p-nodes.us."); // Luke Dashjr
+         vSeeds.emplace_back("seed.bitcoin.jonasschnelli.ch."); // Jonas Schnelli, only supports x1, x5, x9, and xd
+         vSeeds.emplace_back("seed.btc.petertodd.net."); // Peter Todd, only supports x1, x5, x9, and xd
+         vSeeds.emplace_back("seed.bitcoin.sprovoost.nl."); // Sjors Provoost
+         vSeeds.emplace_back("dnsseed.emzy.de."); // Stephan Oeste
+         vSeeds.emplace_back("seed.bitcoin.wiz.biz."); // Jason Maurice
+-        vSeeds.emplace_back("seed.mainnet.achownodes.xyz."); // Ava Chow, only supports x1, x5, x9, x49, x809, x849, xd, x400, x404, x408, x448, xc08, xc48, x40c
+ 
+         base58Prefixes[PUBKEY_ADDRESS] = std::vector<unsigned char>(1,0);
+         base58Prefixes[SCRIPT_ADDRESS] = std::vector<unsigned char>(1,5);
+@@ -218,21 +216,19 @@ public:
+         m_chain_type = ChainType::TESTNET;
+         consensus.signet_blocks = false;
+         consensus.signet_challenge.clear();
+-        consensus.nSubsidyHalvingInterval = 210000;
+-        consensus.script_flag_exceptions.emplace( // BIP16 exception
+-            uint256{"00000000dd30457c001f4095d208cc1296b0eed002427aa599874af7a432b105"}, SCRIPT_VERIFY_NONE);
+-        consensus.BIP34Height = 21111;
+-        consensus.BIP34Hash = uint256{"0000000023b3a96d3484e5abb3755c413e7d41500f8e2a5c3f0dd01299cd8ef8"};
+-        consensus.BIP65Height = 581885; // 00000000007f6655f22f98e72ed80d8b06dc761d5da09df0fa1dc4be4f861eb6
+-        consensus.BIP66Height = 330776; // 000000002104c8c45e99a8853285a3b592602a3ccde2b832481da85e9e4ba182
+-        consensus.CSVHeight = 770112; // 00000000025e930139bac5c6c31a403776da130831ab85be56578f3fa75369bb
+-        consensus.SegwitHeight = 834624; // 00000000002b980fcd729daaa248fd9316a5200e9b367f4ff2c42453e84201ca
+-        consensus.MinBIP9WarningHeight = 836640; // segwit activation height + miner confirmation window
+-        consensus.powLimit = uint256{"00000000ffffffffffffffffffffffffffffffffffffffffffffffffffffffff"};
+-        consensus.nPowTargetTimespan = 14 * 24 * 60 * 60; // two weeks
+-        consensus.nPowTargetSpacing = 10 * 60;
++        consensus.nSubsidyHalvingInterval = 840000;
++                consensus.BIP34Height = 1;
++        consensus.BIP34Hash = uint256{};
++        consensus.BIP65Height = 1; // 00000000007f6655f22f98e72ed80d8b06dc761d5da09df0fa1dc4be4f861eb6
++        consensus.BIP66Height = 1; // 000000002104c8c45e99a8853285a3b592602a3ccde2b832481da85e9e4ba182
++        consensus.CSVHeight = 1; // 00000000025e930139bac5c6c31a403776da130831ab85be56578f3fa75369bb
++        consensus.SegwitHeight = 1; // 00000000002b980fcd729daaa248fd9316a5200e9b367f4ff2c42453e84201ca
++        consensus.MinBIP9WarningHeight = 0;
++        consensus.powLimit = uint256{"00ffff0000000000000000000000000000000000000000000000000000000000"}; // era2 cap = exact expansion of compact 0x2000ffff; era1 cap (0x1f0fffff) enforced in pow.cpp. NOTE: one extra leading zero here made powLimit 256x too small, so DeriveTarget rejected every era-1 block as "proof of work target out of range".
++        consensus.nPowTargetTimespan = 150;
++        consensus.nPowTargetSpacing = 150;
+         consensus.fPowAllowMinDifficultyBlocks = true;
+-        consensus.enforce_BIP94 = false;
++        consensus.enforce_BIP94 = true;
+         consensus.fPowNoRetargeting = false;
+         consensus.nRuleChangeActivationThreshold = 1512; // 75% for testchains
+         consensus.nMinerConfirmationWindow = 2016; // nPowTargetTimespan / nPowTargetSpacing
+@@ -243,70 +239,50 @@ public:
+ 
+         // Deployment of Taproot (BIPs 340-342)
+         consensus.vDeployments[Consensus::DEPLOYMENT_TAPROOT].bit = 2;
+-        consensus.vDeployments[Consensus::DEPLOYMENT_TAPROOT].nStartTime = 1619222400; // April 24th, 2021
+-        consensus.vDeployments[Consensus::DEPLOYMENT_TAPROOT].nTimeout = 1628640000; // August 11th, 2021
++        consensus.vDeployments[Consensus::DEPLOYMENT_TAPROOT].nStartTime = Consensus::BIP9Deployment::ALWAYS_ACTIVE;
++        consensus.vDeployments[Consensus::DEPLOYMENT_TAPROOT].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
+         consensus.vDeployments[Consensus::DEPLOYMENT_TAPROOT].min_activation_height = 0; // No activation delay
+ 
+-        consensus.nMinimumChainWork = uint256{"0000000000000000000000000000000000000000000015f5e0c9f13455b0eb17"};
+-        consensus.defaultAssumeValid = uint256{"00000000000003fc7967410ba2d0a8a8d50daedc318d43e8baf1a9782c236a57"}; // 3974606
++        consensus.nMinimumChainWork = uint256{"000000000000000000000000000000000000000000000000000000000000a000"};
++        consensus.defaultAssumeValid = uint256{};
+ 
+-        pchMessageStart[0] = 0x0b;
+-        pchMessageStart[1] = 0x11;
+-        pchMessageStart[2] = 0x09;
+-        pchMessageStart[3] = 0x07;
+-        nDefaultPort = 18333;
++        pchMessageStart[0] = 0x4b;
++        pchMessageStart[1] = 0x41;
++        pchMessageStart[2] = 0x54;
++        pchMessageStart[3] = 0x74;
++        nDefaultPort = 19333;
+         nPruneAfterHeight = 1000;
+-        m_assumed_blockchain_size = 200;
+-        m_assumed_chain_state_size = 19;
++        m_assumed_blockchain_size = 1;
++        m_assumed_chain_state_size = 1;
+ 
+-        genesis = CreateGenesisBlock(1296688602, 414098458, 0x1d00ffff, 1, 50 * COIN);
++        genesis = CreateGenesisBlock(1795937460, 3940592228, 0x1d00ffff, 1, 125 * COIN / 10);
+         consensus.hashGenesisBlock = genesis.GetHash();
+-        assert(consensus.hashGenesisBlock == uint256{"000000000933ea01ad0ee984209779baaec3ced90fa3f408719526f8d77f4943"});
+-        assert(genesis.hashMerkleRoot == uint256{"4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b"});
++        assert(consensus.hashGenesisBlock == uint256{"00000000099973128de7aa365e79c0ef1493fd8f1e7ece02b0d7e3ed18f4d878"});
++        assert(genesis.hashMerkleRoot == uint256{"ce616b2af3384345925d6a7ad42f304888da902199000c2ef69a294446d7fa46"});
+ 
+         vFixedSeeds.clear();
+         vSeeds.clear();
++        vSeeds.emplace_back("testnet-seed.8ie8ieengine.xyz");
+         // nodes with support for servicebits filtering should be at the top
+-        vSeeds.emplace_back("testnet-seed.bitcoin.jonasschnelli.ch.");
+-        vSeeds.emplace_back("seed.tbtc.petertodd.net.");
+-        vSeeds.emplace_back("seed.testnet.bitcoin.sprovoost.nl.");
+-        vSeeds.emplace_back("testnet-seed.bluematt.me."); // Just a static list of stable node(s), only supports x9
+-        vSeeds.emplace_back("seed.testnet.achownodes.xyz."); // Ava Chow, only supports x1, x5, x9, x49, x809, x849, xd, x400, x404, x408, x448, xc08, xc48, x40c
+ 
+-        base58Prefixes[PUBKEY_ADDRESS] = std::vector<unsigned char>(1,111);
+-        base58Prefixes[SCRIPT_ADDRESS] = std::vector<unsigned char>(1,196);
+-        base58Prefixes[SECRET_KEY] =     std::vector<unsigned char>(1,239);
+-        base58Prefixes[EXT_PUBLIC_KEY] = {0x04, 0x35, 0x87, 0xCF};
+-        base58Prefixes[EXT_SECRET_KEY] = {0x04, 0x35, 0x83, 0x94};
++        base58Prefixes[PUBKEY_ADDRESS] = std::vector<unsigned char>(1,109);
++        base58Prefixes[SCRIPT_ADDRESS] = std::vector<unsigned char>(1,198);
++        base58Prefixes[SECRET_KEY] =     std::vector<unsigned char>(1,241);
++        base58Prefixes[EXT_PUBLIC_KEY] = {0x0a, 0x4b, 0x41, 0x56};
++        base58Prefixes[EXT_SECRET_KEY] = {0x0a, 0x4b, 0x41, 0x57};
+ 
+-        bech32_hrp = "tb";
++        bech32_hrp = "tkat";
+ 
+-        vFixedSeeds = std::vector<uint8_t>(std::begin(chainparams_seed_test), std::end(chainparams_seed_test));
++        vFixedSeeds.clear();
+ 
+         fDefaultConsistencyChecks = false;
+         m_is_mockable_chain = false;
+ 
+-        checkpointData = {
+-            {
+-                {546, uint256{"000000002a936ca763904c3c35fce2f3556c559c0214345d31b1bcebf76acb70"}},
+-            }
+-        };
++        checkpointData = {{}};
+ 
+-        m_assumeutxo_data = {
+-            {
+-                .height = 2'500'000,
+-                .hash_serialized = AssumeutxoHash{uint256{"f841584909f68e47897952345234e37fcd9128cd818f41ee6c3ca68db8071be7"}},
+-                .m_chain_tx_count = 66484552,
+-                .blockhash = consteval_ctor(uint256{"0000000000000093bcb68c03a9a168ae252572d348a2eaeba2cdf9231d73206f"}),
+-            }
+-        };
++        m_assumeutxo_data = {};
+ 
+-        chainTxData = ChainTxData{
+-            // Data from RPC: getchaintxstats 4096 00000000000003fc7967410ba2d0a8a8d50daedc318d43e8baf1a9782c236a57
+-            .nTime    = 1741042082,
+-            .tx_count = 475477615,
+-            .dTxRate  = 17.15933950357594,
+-        };
++        chainTxData = ChainTxData{0, 0, 0.0};
+     }
+ };
+ 
+@@ -358,18 +334,10 @@ public:
+         m_assumed_blockchain_size = 11;
+         m_assumed_chain_state_size = 1;
+ 
+-        const char* testnet4_genesis_msg = "03/May/2024 000000000000000000001ebd58c244970b3aa9d783bb001011fbe8ea8e98e00e";
+-        const CScript testnet4_genesis_script = CScript() << "000000000000000000000000000000000000000000000000000000000000000000"_hex << OP_CHECKSIG;
+-        genesis = CreateGenesisBlock(testnet4_genesis_msg,
+-                testnet4_genesis_script,
+-                1714777860,
+-                393743547,
+-                0x1d00ffff,
+-                1,
+-                50 * COIN);
++        genesis = CreateGenesisBlock(1795937460, 3940592228, 0x1d00ffff, 1, 125 * COIN / 10);
+         consensus.hashGenesisBlock = genesis.GetHash();
+-        assert(consensus.hashGenesisBlock == uint256{"00000000da84f2bafbbc53dee25a72ae507ff4914b867c565be350b0da8bf043"});
+-        assert(genesis.hashMerkleRoot == uint256{"7aa0a7ae1e223414cb807e40cd57e667b718e42aaf9306db9102fe28912b7b4e"});
++        assert(consensus.hashGenesisBlock == uint256{"00000000099973128de7aa365e79c0ef1493fd8f1e7ece02b0d7e3ed18f4d878"});
++        assert(genesis.hashMerkleRoot == uint256{"ce616b2af3384345925d6a7ad42f304888da902199000c2ef69a294446d7fa46"});
+ 
+         vFixedSeeds.clear();
+         vSeeds.clear();
+@@ -424,7 +392,6 @@ public:
+             bin = "512103ad5e0edad18cb1f0fc0d28a3d4f1f3e445640337489abb10404f2d1e086be430210359ef5021964fe22d6f8e05b2463c9540ce96883fe3b278760f048f5189f2e6c452ae"_hex_v_u8;
+             vFixedSeeds = std::vector<uint8_t>(std::begin(chainparams_seed_signet), std::end(chainparams_seed_signet));
+             vSeeds.emplace_back("seed.signet.bitcoin.sprovoost.nl.");
+-            vSeeds.emplace_back("seed.signet.achownodes.xyz."); // Ava Chow, only supports x1, x5, x9, x49, x809, x849, xd, x400, x404, x408, x448, xc08, xc48, x40c
+ 
+             consensus.nMinimumChainWork = uint256{"000000000000000000000000000000000000000000000000000002b517f3d1a1"};
+             consensus.defaultAssumeValid = uint256{"000000895a110f46e59eb82bbc5bfb67fa314656009c295509c21b4999f5180a"}; // 237722
+@@ -493,10 +460,10 @@ public:
+         nDefaultPort = 38333;
+         nPruneAfterHeight = 1000;
+ 
+-        genesis = CreateGenesisBlock(1598918400, 52613770, 0x1e0377ae, 1, 50 * COIN);
++        genesis = CreateGenesisBlock(1795937460, 3940592228, 0x1d00ffff, 1, 125 * COIN / 10);
+         consensus.hashGenesisBlock = genesis.GetHash();
+-        assert(consensus.hashGenesisBlock == uint256{"00000008819873e925422c1ff0f99f7cc9bbb232af63a077a480a3633bee1ef6"});
+-        assert(genesis.hashMerkleRoot == uint256{"4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b"});
++        assert(consensus.hashGenesisBlock == uint256{"00000000099973128de7aa365e79c0ef1493fd8f1e7ece02b0d7e3ed18f4d878"});
++        assert(genesis.hashMerkleRoot == uint256{"ce616b2af3384345925d6a7ad42f304888da902199000c2ef69a294446d7fa46"});
+ 
+         m_assumeutxo_data = {
+             {
+@@ -562,10 +529,11 @@ public:
+         consensus.nMinimumChainWork = uint256{};
+         consensus.defaultAssumeValid = uint256{};
+ 
+-        pchMessageStart[0] = 0xfa;
+-        pchMessageStart[1] = 0xbf;
+-        pchMessageStart[2] = 0xb5;
+-        pchMessageStart[3] = 0xda;
++        consensus.nPremineTrancheInterval = 10;
++        pchMessageStart[0] = 0x4b;
++        pchMessageStart[1] = 0x41;
++        pchMessageStart[2] = 0x54;
++        pchMessageStart[3] = 0x72;
+         nDefaultPort = 18444;
+         nPruneAfterHeight = opts.fastprune ? 100 : 1000;
+         m_assumed_blockchain_size = 0;
+@@ -597,10 +565,10 @@ public:
+             consensus.vDeployments[deployment_pos].min_activation_height = version_bits_params.min_activation_height;
+         }
+ 
+-        genesis = CreateGenesisBlock(1296688602, 2, 0x207fffff, 1, 50 * COIN);
++        genesis = CreateGenesisBlock(1795951860, 0, 0x207fffff, 1, 125 * COIN / 10);
+         consensus.hashGenesisBlock = genesis.GetHash();
+-        assert(consensus.hashGenesisBlock == uint256{"0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206"});
+-        assert(genesis.hashMerkleRoot == uint256{"4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b"});
++        assert(consensus.hashGenesisBlock == uint256{"52244effc0295b498697a67ca9fae4d9834f5100933cef4c43a66499a08ccce4"});
++        assert(genesis.hashMerkleRoot == uint256{"ce616b2af3384345925d6a7ad42f304888da902199000c2ef69a294446d7fa46"});
+ 
+         vFixedSeeds.clear(); //!< Regtest mode doesn't have any fixed seeds.
+         vSeeds.clear();
+@@ -611,7 +579,7 @@ public:
+ 
+         checkpointData = {
+             {
+-                {0, uint256{"0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206"}},
++                {0, uint256{"52244effc0295b498697a67ca9fae4d9834f5100933cef4c43a66499a08ccce4"}},
+             }
+         };
+ 
+diff --git a/src/net_processing.cpp b/src/net_processing.cpp
+index 1da3ec9..abe08e6 100644
+--- a/src/net_processing.cpp
++++ b/src/net_processing.cpp
+@@ -2833,6 +2833,19 @@ void PeerManagerImpl::ProcessHeadersMessage(CNode& pfrom, Peer& peer,
+         // A headers message with no headers cannot be an announcement, so assume
+         // it is a response to our last getheaders request, if there is one.
+         peer.m_last_getheaders_timestamp = {};
++        // KAT: an empty response (e.g. from a height-0 peer or a peer
++        // serving no headers) must not pin initial sync for the full
++        // headers timeout; release the sync slot for another peer.
++        {
++            LOCK(cs_main);
++            CNodeState* sync_state = State(pfrom.GetId());
++            if (sync_state && sync_state->fSyncStarted) {
++                sync_state->fSyncStarted = false;
++                if (nSyncStarted > 0) nSyncStarted--;
++                peer.m_headers_sync_timeout = 0us;
++                LogPrintf("KAT headers: empty headers from peer=%d, released initial sync slot\n", pfrom.GetId());
++            }
++        }
+         return;
+     }
+ 
+@@ -2937,8 +2950,10 @@ void PeerManagerImpl::ProcessHeadersMessage(CNode& pfrom, Peer& peer,
+     bool received_new_header{last_received_header == nullptr};
+ 
+     // Now process all the headers.
++    LogPrintf("KAT headers: received %d headers from peer=%d\n", (int)nCount, pfrom.GetId());
+     BlockValidationState state;
+     if (!m_chainman.ProcessNewBlockHeaders(headers, /*min_pow_checked=*/true, state, &pindexLast)) {
++        LogPrintf("KAT headers: ProcessNewBlockHeaders failed peer=%d state=%s\n", pfrom.GetId(), state.ToString());
+         if (state.IsInvalid()) {
+             MaybePunishNodeForBlock(pfrom.GetId(), state, via_compact_block, "invalid header received");
+             return;
+@@ -5493,7 +5508,7 @@ bool PeerManagerImpl::SendMessages(CNode* pto)
+ 
+         if (!state.fSyncStarted && CanServeBlocks(*peer) && !m_chainman.m_blockman.LoadingBlocks()) {
+             // Only actively request headers from a single peer, unless we're close to today.
+-            if ((nSyncStarted == 0 && sync_blocks_and_headers_from_peer) || m_chainman.m_best_header->Time() > NodeClock::now() - 24h) {
++            if (((nSyncStarted == 0 && sync_blocks_and_headers_from_peer) || m_chainman.m_best_header->Time() > NodeClock::now() - 24h) && peer->m_starting_height > m_chainman.m_best_header->nHeight) { // KAT: skip peers not ahead of us (height-0 peer must not hijack sync)
+                 const CBlockIndex* pindexStart = m_chainman.m_best_header;
+                 /* If possible, start at the block preceding the currently
+                    best known header.  This ensures that we always get a
+@@ -5505,7 +5520,7 @@ bool PeerManagerImpl::SendMessages(CNode* pto)
+                 if (pindexStart->pprev)
+                     pindexStart = pindexStart->pprev;
+                 if (MaybeSendGetHeaders(*pto, GetLocator(pindexStart), *peer)) {
+-                    LogDebug(BCLog::NET, "initial getheaders (%d) to peer=%d (startheight:%d)\n", pindexStart->nHeight, pto->GetId(), peer->m_starting_height);
++                    LogPrintf("KAT headers: initial getheaders (%d) to peer=%d (startheight:%d)\n", pindexStart->nHeight, pto->GetId(), peer->m_starting_height);
+ 
+                     state.fSyncStarted = true;
+                     peer->m_headers_sync_timeout = current_time + HEADERS_DOWNLOAD_TIMEOUT_BASE +
+diff --git a/src/node/blockstorage.cpp b/src/node/blockstorage.cpp
+index 372395d..09038f0 100644
+--- a/src/node/blockstorage.cpp
++++ b/src/node/blockstorage.cpp
+@@ -17,6 +17,7 @@
+ #include <kernel/notifications_interface.h>
+ #include <logging.h>
+ #include <pow.h>
++#include <randomx_pow.h>
+ #include <primitives/block.h>
+ #include <primitives/transaction.h>
+ #include <random.h>
+@@ -132,7 +133,11 @@ bool BlockTreeDB::LoadBlockIndexGuts(const Consensus::Params& consensusParams, s
+                 pindexNew->nStatus        = diskindex.nStatus;
+                 pindexNew->nTx            = diskindex.nTx;
+ 
+-                if (!CheckProofOfWork(pindexNew->GetBlockHash(), pindexNew->nBits, consensusParams)) {
++                // KAT: genesis exempt; heights 1..2047 re-verify RandomX
++                // (seed=genesis); >=2048 defers (seed ancestor may not be
++                // loaded yet; entries were validated on acceptance).
++                if (pindexNew->nHeight >= 1 &&
++                    !CheckProofOfWorkHeader(pindexNew->GetBlockHeader(), consensusParams.hashGenesisBlock, consensusParams)) {
+                     LogError("%s: CheckProofOfWork failed: %s\n", __func__, pindexNew->ToString());
+                     return false;
+                 }
+@@ -1015,8 +1020,23 @@ bool BlockManager::ReadBlock(CBlock& block, const FlatFilePos& pos) const
+         return false;
+     }
+ 
+-    // Check the header
+-    if (!CheckProofOfWork(block.GetHash(), block.nBits, GetConsensus())) {
++    // Check the header (KAT: RandomX, seed resolved from block index;
++    // genesis exempt by hash)
++    if (block.GetHash() != GetConsensus().hashGenesisBlock) {
++        LOCK(cs_main);
++        const auto it = m_block_index.find(block.hashPrevBlock);
++        const CBlockIndex* seed_index = nullptr;
++        int height = -1;
++        if (it != m_block_index.end()) {
++            height = it->second.nHeight + 1;
++            seed_index = it->second.GetAncestor(RandomXSeedHeight(height));
++        }
++        if (!seed_index || !CheckProofOfWorkHeader(block, seed_index->GetBlockHash(), GetConsensus())) {
++            LogError("%s: Errors in block header at %s\n", __func__, pos.ToString());
++            return false;
++        }
++    }
++    if (false) {
+         LogError("%s: Errors in block header at %s\n", __func__, pos.ToString());
+         return false;
+     }
+diff --git a/src/node/miner.cpp b/src/node/miner.cpp
+index 33eeaf9..e4dd6aa 100644
+--- a/src/node/miner.cpp
++++ b/src/node/miner.cpp
+@@ -162,6 +162,17 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock()
+     coinbaseTx.vout.resize(1);
+     coinbaseTx.vout[0].scriptPubKey = m_options.coinbase_output_script;
+     coinbaseTx.vout[0].nValue = nFees + GetBlockSubsidy(nHeight, chainparams.GetConsensus());
++    // KAT premine D13-C: split tranche into its own locked-script output.
++    if (chainparams.GetConsensus().IsPremineTrancheHeight(nHeight)) {
++        const CAmount tranche = chainparams.GetConsensus().nPremineTrancheAmount * COIN;
++        coinbaseTx.vout[0].nValue -= tranche;
++        CTxOut tranche_out;
++        tranche_out.nValue = tranche;
++        tranche_out.scriptPubKey = CScript() << OP_1 << std::vector<unsigned char>{
++            0x07,0x8e,0x8a,0x10,0x4e,0xf2,0x98,0xa8,0x97,0x80,0xab,0x83,0xf8,0xa8,0x1a,0xc4,
++            0x1d,0x66,0xcb,0x34,0x5c,0xaa,0xf5,0x89,0x99,0x7f,0x00,0x0b,0x4a,0xb2,0x65,0x2a};
++        coinbaseTx.vout.push_back(tranche_out);
++    }
+     coinbaseTx.vin[0].scriptSig = CScript() << nHeight << OP_0;
+     pblock->vtx[0] = MakeTransactionRef(std::move(coinbaseTx));
+     pblocktemplate->vchCoinbaseCommitment = m_chainstate.m_chainman.GenerateCoinbaseCommitment(*pblock, pindexPrev);
+diff --git a/src/pow.cpp b/src/pow.cpp
+index 686b177..363f1c9 100644
+--- a/src/pow.cpp
++++ b/src/pow.cpp
+@@ -1,5 +1,6 @@
+ // Copyright (c) 2009-2010 Satoshi Nakamoto
+ // Copyright (c) 2009-2022 The Bitcoin Core developers
++// Copyright (c) 2026 KAT contributors
+ // Distributed under the MIT software license, see the accompanying
+ // file COPYING or http://www.opensource.org/licenses/mit-license.php.
+ 
+@@ -7,136 +8,98 @@
+ 
+ #include <arith_uint256.h>
+ #include <chain.h>
++#include <logging.h>
+ #include <primitives/block.h>
++#include <randomx_pow.h>
+ #include <uint256.h>
+ #include <util/check.h>
+ 
+-unsigned int GetNextWorkRequired(const CBlockIndex* pindexLast, const CBlockHeader *pblock, const Consensus::Params& params)
++#include <algorithm>
++#include <mutex>
++
++// KAT difficulty: DigiShield per-block retarget, 150s spacing.
++// Era rule reconstructed from live chain evidence: powLimit compact is
++// 0x1f0fffff for heights <= 2047 and 0x2000ffff for heights >= 2048
++// (the RandomX seed-epoch boundary). params.powLimit holds the era-2
++// (maximum) limit so target-range checks accept both eras; the exact
++// nBits contextual check enforces the era floor via GetNextWorkRequired.
++uint256 KatEraPowLimit(int nHeight, const Consensus::Params& params)
++{
++    if (nHeight >= RANDOMX_EPOCH_LENGTH) return params.powLimit;
++    // Era-1 limit: exact compact expansion of 0x1f0fffff, unless the
++    // network powLimit is already tighter (e.g. regtest/mainnet params).
++    const uint256 era1{"000fffff00000000000000000000000000000000000000000000000000000000"};
++    return UintToArith256(params.powLimit) < UintToArith256(era1) ? params.powLimit : era1;
++}
++
++unsigned int GetNextWorkRequired(const CBlockIndex* pindexLast, const CBlockHeader* pblock, const Consensus::Params& params)
+ {
+     assert(pindexLast != nullptr);
+-    unsigned int nProofOfWorkLimit = UintToArith256(params.powLimit).GetCompact();
+-
+-    // Only change once per difficulty adjustment interval
+-    if ((pindexLast->nHeight+1) % params.DifficultyAdjustmentInterval() != 0)
+-    {
+-        if (params.fPowAllowMinDifficultyBlocks)
+-        {
+-            // Special difficulty rule for testnet:
+-            // If the new block's timestamp is more than 2* 10 minutes
+-            // then allow mining of a min-difficulty block.
+-            if (pblock->GetBlockTime() > pindexLast->GetBlockTime() + params.nPowTargetSpacing*2)
+-                return nProofOfWorkLimit;
+-            else
+-            {
+-                // Return the last non-special-min-difficulty-rules-block
+-                const CBlockIndex* pindex = pindexLast;
+-                while (pindex->pprev && pindex->nHeight % params.DifficultyAdjustmentInterval() != 0 && pindex->nBits == nProofOfWorkLimit)
+-                    pindex = pindex->pprev;
+-                return pindex->nBits;
+-            }
++    if (params.fPowNoRetargeting) return pindexLast->nBits;
++    const int nHeight = pindexLast->nHeight + 1;
++    const unsigned int nProofOfWorkLimit = UintToArith256(KatEraPowLimit(nHeight, params)).GetCompact();
++
++    if (params.fPowAllowMinDifficultyBlocks) {
++        // Min-difficulty escape: >2*spacing since prev block => floor.
++        if (pblock->GetBlockTime() > pindexLast->GetBlockTime() + params.nPowTargetSpacing * 2) {
++            return nProofOfWorkLimit;
+         }
+-        return pindexLast->nBits;
++        // Otherwise fall through to DigiShield from the previous block,
++        // even if it was itself a min-difficulty block.
+     }
+ 
+-    // Go back by what we want to be 14 days worth of blocks
+-    int nHeightFirst = pindexLast->nHeight - (params.DifficultyAdjustmentInterval()-1);
+-    assert(nHeightFirst >= 0);
+-    const CBlockIndex* pindexFirst = pindexLast->GetAncestor(nHeightFirst);
+-    assert(pindexFirst);
+-
++    const CBlockIndex* pindexFirst = pindexLast->pprev ? pindexLast->pprev : pindexLast;
+     return CalculateNextWorkRequired(pindexLast, pindexFirst->GetBlockTime(), params);
+ }
+ 
+ unsigned int CalculateNextWorkRequired(const CBlockIndex* pindexLast, int64_t nFirstBlockTime, const Consensus::Params& params)
+ {
+-    if (params.fPowNoRetargeting)
+-        return pindexLast->nBits;
+-
+-    // Limit adjustment step
+-    int64_t nActualTimespan = pindexLast->GetBlockTime() - nFirstBlockTime;
+-    if (nActualTimespan < params.nPowTargetTimespan/4)
+-        nActualTimespan = params.nPowTargetTimespan/4;
+-    if (nActualTimespan > params.nPowTargetTimespan*4)
+-        nActualTimespan = params.nPowTargetTimespan*4;
+-
+-    // Retarget
+-    const arith_uint256 bnPowLimit = UintToArith256(params.powLimit);
+-    arith_uint256 bnNew;
+-
+-    // Special difficulty rule for Testnet4
+-    if (params.enforce_BIP94) {
+-        // Here we use the first block of the difficulty period. This way
+-        // the real difficulty is always preserved in the first block as
+-        // it is not allowed to use the min-difficulty exception.
+-        int nHeightFirst = pindexLast->nHeight - (params.DifficultyAdjustmentInterval()-1);
+-        const CBlockIndex* pindexFirst = pindexLast->GetAncestor(nHeightFirst);
+-        bnNew.SetCompact(pindexFirst->nBits);
+-    } else {
+-        bnNew.SetCompact(pindexLast->nBits);
+-    }
++    if (params.fPowNoRetargeting) return pindexLast->nBits;
+ 
+-    bnNew *= nActualTimespan;
+-    bnNew /= params.nPowTargetTimespan;
++    const int64_t nActualTimespan = pindexLast->GetBlockTime() - nFirstBlockTime;
++    // DigiShield amplitude filter: 1/8 of deviation, clamped to
++    // [timespan - timespan/4, timespan + timespan/2] (target -25%/+50%).
++    int64_t nModulatedTimespan = params.nPowTargetTimespan + (nActualTimespan - params.nPowTargetTimespan) / 8;
++    const int64_t nMinTimespan = params.nPowTargetTimespan - params.nPowTargetTimespan / 4;
++    const int64_t nMaxTimespan = params.nPowTargetTimespan + params.nPowTargetTimespan / 2;
++    nModulatedTimespan = std::clamp(nModulatedTimespan, nMinTimespan, nMaxTimespan);
+ 
+-    if (bnNew > bnPowLimit)
+-        bnNew = bnPowLimit;
++    arith_uint256 bnNew;
++    bnNew.SetCompact(pindexLast->nBits);
++    bnNew /= params.nPowTargetTimespan; // divide first (overflow guard)
++    bnNew *= nModulatedTimespan;
+ 
++    const arith_uint256 bnPowLimit = UintToArith256(KatEraPowLimit(pindexLast->nHeight + 1, params));
++    if (bnNew > bnPowLimit) bnNew = bnPowLimit;
+     return bnNew.GetCompact();
+ }
+ 
+-// Check that on difficulty adjustments, the new difficulty does not increase
+-// or decrease beyond the permitted limits.
+ bool PermittedDifficultyTransition(const Consensus::Params& params, int64_t height, uint32_t old_nbits, uint32_t new_nbits)
+ {
+     if (params.fPowAllowMinDifficultyBlocks) return true;
+-
+-    if (height % params.DifficultyAdjustmentInterval() == 0) {
+-        int64_t smallest_timespan = params.nPowTargetTimespan/4;
+-        int64_t largest_timespan = params.nPowTargetTimespan*4;
+-
+-        const arith_uint256 pow_limit = UintToArith256(params.powLimit);
+-        arith_uint256 observed_new_target;
+-        observed_new_target.SetCompact(new_nbits);
+-
+-        // Calculate the largest difficulty value possible:
+-        arith_uint256 largest_difficulty_target;
+-        largest_difficulty_target.SetCompact(old_nbits);
+-        largest_difficulty_target *= largest_timespan;
+-        largest_difficulty_target /= params.nPowTargetTimespan;
+-
+-        if (largest_difficulty_target > pow_limit) {
+-            largest_difficulty_target = pow_limit;
+-        }
+-
+-        // Round and then compare this new calculated value to what is
+-        // observed.
+-        arith_uint256 maximum_new_target;
+-        maximum_new_target.SetCompact(largest_difficulty_target.GetCompact());
+-        if (maximum_new_target < observed_new_target) return false;
+-
+-        // Calculate the smallest difficulty value possible:
+-        arith_uint256 smallest_difficulty_target;
+-        smallest_difficulty_target.SetCompact(old_nbits);
+-        smallest_difficulty_target *= smallest_timespan;
+-        smallest_difficulty_target /= params.nPowTargetTimespan;
+-
+-        if (smallest_difficulty_target > pow_limit) {
+-            smallest_difficulty_target = pow_limit;
+-        }
+-
+-        // Round and then compare this new calculated value to what is
+-        // observed.
+-        arith_uint256 minimum_new_target;
+-        minimum_new_target.SetCompact(smallest_difficulty_target.GetCompact());
+-        if (minimum_new_target > observed_new_target) return false;
+-    } else if (old_nbits != new_nbits) {
+-        return false;
+-    }
++    // DigiShield bounds: new target within [3/4, 3/2] of old (divide-first).
++    const arith_uint256 pow_limit = UintToArith256(KatEraPowLimit(static_cast<int>(height), params));
++    arith_uint256 observed;
++    observed.SetCompact(new_nbits);
++    arith_uint256 largest;
++    largest.SetCompact(old_nbits);
++    largest /= params.nPowTargetTimespan;
++    largest *= params.nPowTargetTimespan + params.nPowTargetTimespan / 2;
++    if (largest > pow_limit) largest = pow_limit;
++    arith_uint256 maximum;
++    maximum.SetCompact(largest.GetCompact());
++    if (maximum < observed) return false;
++    arith_uint256 smallest;
++    smallest.SetCompact(old_nbits);
++    smallest /= params.nPowTargetTimespan;
++    smallest *= params.nPowTargetTimespan - params.nPowTargetTimespan / 4;
++    if (smallest > pow_limit) smallest = pow_limit;
++    arith_uint256 minimum;
++    minimum.SetCompact(smallest.GetCompact());
++    if (minimum > observed) return false;
+     return true;
+ }
+ 
+-// Bypasses the actual proof of work check during fuzz testing with a simplified validation checking whether
+-// the most significant bit of the last byte of the hash is set.
+ bool CheckProofOfWork(uint256 hash, unsigned int nBits, const Consensus::Params& params)
+ {
+     if constexpr (G_FUZZING) return (hash.data()[31] & 0x80) == 0;
+@@ -148,13 +111,10 @@ std::optional<arith_uint256> DeriveTarget(unsigned int nBits, const uint256 pow_
+     bool fNegative;
+     bool fOverflow;
+     arith_uint256 bnTarget;
+-
+     bnTarget.SetCompact(nBits, &fNegative, &fOverflow);
+-
+-    // Check range
+-    if (fNegative || bnTarget == 0 || fOverflow || bnTarget > UintToArith256(pow_limit))
++    if (fNegative || bnTarget == 0 || fOverflow || bnTarget > UintToArith256(pow_limit)) {
+         return {};
+-
++    }
+     return bnTarget;
+ }
+ 
+@@ -162,10 +122,23 @@ bool CheckProofOfWorkImpl(uint256 hash, unsigned int nBits, const Consensus::Par
+ {
+     auto bnTarget{DeriveTarget(nBits, params.powLimit)};
+     if (!bnTarget) return false;
+-
+-    // Check proof of work matches claimed amount
+-    if (UintToArith256(hash) > bnTarget)
+-        return false;
+-
++    if (UintToArith256(hash) > bnTarget) return false;
+     return true;
+ }
++
++bool CheckProofOfWorkHeader(const CBlockHeader& header, const uint256& seed_key, const Consensus::Params& params)
++{
++    // AuxPoW-flagged versions are rejected: exactly one PoW rule.
++    if (header.nVersion & (1 << 8)) return false;
++    // Cheap target-range check before the RandomX hash.
++    auto bnTarget{DeriveTarget(header.nBits, params.powLimit)};
++    if (!bnTarget) return false;
++    static std::once_flag kat_powlimit_log_once;
++    std::call_once(kat_powlimit_log_once, [&] {
++        LogPrintf("KAT PoW: target-range check passed (nBits=%08x powLimit=%s)\n",
++                  header.nBits, params.powLimit.ToString());
++    });
++    auto pow_hash = GetRandomXPoWHash(header, seed_key);
++    if (!pow_hash) return false; // fail closed, no fallback hash
++    return UintToArith256(*pow_hash) <= bnTarget;
++}
+diff --git a/src/pow.h b/src/pow.h
+index ceba55d..6c059ae 100644
+--- a/src/pow.h
++++ b/src/pow.h
+@@ -31,6 +31,10 @@ unsigned int CalculateNextWorkRequired(const CBlockIndex* pindexLast, int64_t nF
+ 
+ /** Check whether a block hash satisfies the proof-of-work requirement specified by nBits */
+ bool CheckProofOfWork(uint256 hash, unsigned int nBits, const Consensus::Params&);
++/** KAT: verify RandomX PoW of a pure header under the given seed key.
++ * Also enforces target range and rejects auxpow-flagged versions. */
++bool CheckProofOfWorkHeader(const CBlockHeader& header, const uint256& seed_key, const Consensus::Params&);
++uint256 KatEraPowLimit(int nHeight, const Consensus::Params&);
+ bool CheckProofOfWorkImpl(uint256 hash, unsigned int nBits, const Consensus::Params&);
+ 
+ /**
+diff --git a/src/randomx_pow.cpp b/src/randomx_pow.cpp
+new file mode 100644
+index 0000000..56ccec4
+--- /dev/null
++++ b/src/randomx_pow.cpp
+@@ -0,0 +1,133 @@
++// Copyright (c) 2026 KAT contributors
++// Distributed under the MIT software license, see the accompanying
++// file COPYING or http://www.opensource.org/licenses/mit-license.php.
++#include <randomx_pow.h>
++
++#include <logging.h>
++#include <primitives/block.h>
++#include <serialize.h>
++#include <streams.h>
++
++#include <randomx.h>
++
++#include <array>
++#include <cstring>
++#include <memory>
++#include <mutex>
++#include <vector>
++
++namespace {
++
++struct CacheDeleter { void operator()(randomx_cache* p) const { randomx_release_cache(p); } };
++struct VmDeleter { void operator()(randomx_vm* p) const { randomx_destroy_vm(p); } };
++
++// Known-answer test: live testnet block 1 header under the genesis seed
++// (internal byte order). Verified 2026-12-29 against gateway heights
++// 1,2,3,100,2047,2048,4095,4096,4381: internal seed + LE output is the
++// only variant that validates; display seed / BE output never do.
++// On Raspberry Pi (aarch64) the auto-detected JIT flags produced a
++// different hash and every live header was rejected "high-hash", while
++// the identical code validated on x86_64. So: probe flag combinations
++// once, keep the first that reproduces the live vector, and fall back
++// to portable interpreted mode rather than silently rejecting the chain.
++const unsigned char KAT_TEST_SEED[32] = {
++    0x78,0xd8,0xf4,0x18,0xed,0xe3,0xd7,0xb0,0x02,0xce,0x7e,0x1e,0x8f,0xfd,0x93,0x14,
++    0xef,0xc0,0x79,0x5e,0x36,0xaa,0xe7,0x8d,0x12,0x73,0x99,0x09,0x00,0x00,0x00,0x00};
++const unsigned char KAT_TEST_HEADER[80] = {
++    0x04,0x00,0x00,0x00,0x78,0xd8,0xf4,0x18,0xed,0xe3,0xd7,0xb0,0x02,0xce,0x7e,0x1e,
++    0x8f,0xfd,0x93,0x14,0xef,0xc0,0x79,0x5e,0x36,0xaa,0xe7,0x8d,0x12,0x73,0x99,0x09,
++    0x00,0x00,0x00,0x00,0xae,0x34,0xc3,0xfe,0x34,0x0a,0x4a,0x69,0x03,0x72,0x22,0x3b,
++    0xa8,0x52,0xb0,0xf6,0x7c,0xcd,0xd5,0x10,0x6f,0x10,0x14,0x4b,0xda,0x37,0xff,0x64,
++    0x66,0x51,0xab,0xf5,0x0d,0xe3,0x22,0x6b,0xff,0xff,0x0f,0x1f,0xbf,0x08,0x00,0x00};
++const unsigned char KAT_TEST_HASH[32] = {
++    0x21,0xf8,0x78,0x37,0x53,0x4a,0x76,0xf9,0x88,0x42,0x07,0xd2,0x9e,0xd0,0x34,0x6d,
++    0x9e,0x22,0x13,0x1b,0xd1,0xb1,0xc4,0x3f,0x71,0x5d,0xba,0x9c,0x6a,0x75,0x0e,0x00};
++
++bool FlagsPassKnownAnswer(randomx_flags flags)
++{
++    std::unique_ptr<randomx_cache, CacheDeleter> cache{randomx_alloc_cache(flags)};
++    if (!cache) return false;
++    randomx_init_cache(cache.get(), KAT_TEST_SEED, 32);
++    std::unique_ptr<randomx_vm, VmDeleter> vm{randomx_create_vm(flags, cache.get(), nullptr)};
++    if (!vm) return false;
++    unsigned char out[32];
++    randomx_calculate_hash(vm.get(), KAT_TEST_HEADER, 80, out);
++    return std::memcmp(out, KAT_TEST_HASH, 32) == 0;
++}
++
++randomx_flags ChosenFlags()
++{
++    static randomx_flags chosen = RANDOMX_FLAG_DEFAULT;
++    static std::once_flag once;
++    std::call_once(once, [] {
++        const randomx_flags auto_flags = randomx_get_flags();
++        std::vector<randomx_flags> candidates;
++        auto add = [&](randomx_flags f) {
++            for (auto c : candidates) if (c == f) return;
++            candidates.push_back(f);
++        };
++        add(auto_flags);
++        if (auto_flags & RANDOMX_FLAG_JIT) add(static_cast<randomx_flags>(auto_flags | RANDOMX_FLAG_SECURE));
++        add(static_cast<randomx_flags>(RANDOMX_FLAG_JIT | RANDOMX_FLAG_HARD_AES));
++        add(RANDOMX_FLAG_JIT);
++        add(RANDOMX_FLAG_HARD_AES);
++        add(RANDOMX_FLAG_DEFAULT);
++        for (auto f : candidates) {
++            if (FlagsPassKnownAnswer(f)) {
++                chosen = f;
++                LogPrintf("KAT RandomX: known-answer test passed with flags=%d (auto=%d)\n",
++                          static_cast<int>(f), static_cast<int>(auto_flags));
++                return;
++            }
++            LogPrintf("KAT RandomX: known-answer test FAILED with flags=%d, trying next\n",
++                      static_cast<int>(f));
++        }
++        LogPrintf("KAT RandomX: ERROR no flag combination reproduces live block 1; "
++                  "using portable default, headers will fail closed\n");
++        chosen = RANDOMX_FLAG_DEFAULT;
++    });
++    return chosen;
++}
++
++/** Per-thread light-mode RandomX state, re-seeded only on epoch change. */
++struct ThreadState {
++    std::unique_ptr<randomx_cache, CacheDeleter> cache;
++    std::unique_ptr<randomx_vm, VmDeleter> vm;
++    uint256 seed;
++    bool seeded{false};
++
++    bool EnsureSeed(const uint256& seed_key)
++    {
++        if (seeded && seed == seed_key) return true;
++        const randomx_flags flags = ChosenFlags();
++        // Cache and VM flags must match the probed combination exactly;
++        // recreate both on (re)seed instead of reusing a cache allocated
++        // under different flags.
++        vm.reset();
++        cache.reset(randomx_alloc_cache(flags));
++        if (!cache) { seeded = false; return false; }
++        randomx_init_cache(cache.get(), seed_key.data(), 32);
++        vm.reset(randomx_create_vm(flags, cache.get(), nullptr));
++        if (!vm) { seeded = false; return false; }
++        seed = seed_key;
++        seeded = true;
++        return true;
++    }
++};
++
++} // namespace
++
++std::optional<uint256> GetRandomXPoWHash(const CBlockHeader& header, const uint256& seed_key)
++{
++    // Serialize the 80-byte pure header (no auxpow data exists in KAT).
++    DataStream ss;
++    ss << header;
++    if (ss.size() != 80) return std::nullopt;
++
++    thread_local ThreadState state;
++    if (!state.EnsureSeed(seed_key)) return std::nullopt;
++
++    uint256 out;
++    randomx_calculate_hash(state.vm.get(), ss.data(), ss.size(), out.data());
++    return out;
++}
+diff --git a/src/randomx_pow.h b/src/randomx_pow.h
+new file mode 100644
+index 0000000..7e1ea66
+--- /dev/null
++++ b/src/randomx_pow.h
+@@ -0,0 +1,40 @@
++// Copyright (c) 2026 KAT contributors
++// Distributed under the MIT software license, see the accompanying
++// file COPYING or http://www.opensource.org/licenses/mit-license.php.
++#ifndef BITCOIN_RANDOMX_POW_H
++#define BITCOIN_RANDOMX_POW_H
++
++#include <uint256.h>
++
++#include <cstdint>
++#include <optional>
++
++class CBlockHeader;
++
++/** KAT RandomX proof of work (reconstructed from public spec).
++ * PoW hash = RandomX(seed_key, 80-byte pure header), light mode.
++ * Seed epochs are 2048 blocks; seed is the ancestor block hash at
++ * epoch_start - 64, with epoch 0 seeded by the genesis hash.
++ * Block identity hash remains SHA256d. Genesis is PoW-exempt.
++ */
++static constexpr int RANDOMX_EPOCH_LENGTH = 2048;
++static constexpr int RANDOMX_SEED_LAG = 64;
++
++/** Height whose block hash seeds RandomX for a block at nHeight. */
++inline int RandomXSeedHeight(int nHeight)
++{
++    // LIVE EVIDENCE (2026-12-28): headers at heights 2048..3771 validate
++    // under the GENESIS seed and NOT under the documented epoch seed
++    // (ancestor at 1984). The live era-2 binary therefore does not roll
++    // the seed at 2048. Seed is genesis at every observed height.
++    // UNKNOWN: behaviour at/after 4096 -- revalidate before then.
++    (void)nHeight;
++    return 0;
++}
++
++/** Compute RandomX PoW hash of an 80-byte pure header under seed_key
++ * (internal byte order). Returns nullopt on allocation failure;
++ * callers must fail closed. Thread-safe: per-thread VM/cache. */
++std::optional<uint256> GetRandomXPoWHash(const CBlockHeader& header, const uint256& seed_key);
++
++#endif // BITCOIN_RANDOMX_POW_H
+diff --git a/src/rpc/mining.cpp b/src/rpc/mining.cpp
+index b527e68..30445c1 100644
+--- a/src/rpc/mining.cpp
++++ b/src/rpc/mining.cpp
+@@ -25,6 +25,7 @@
+ #include <node/warnings.h>
+ #include <policy/ephemeral_policy.h>
+ #include <pow.h>
++#include <randomx_pow.h>
+ #include <rpc/blockchain.h>
+ #include <rpc/mining.h>
+ #include <rpc/server.h>
+@@ -137,7 +138,16 @@ static bool GenerateBlock(ChainstateManager& chainman, CBlock&& block, uint64_t&
+     block_out.reset();
+     block.hashMerkleRoot = BlockMerkleRoot(block);
+ 
+-    while (max_tries > 0 && block.nNonce < std::numeric_limits<uint32_t>::max() && !CheckProofOfWork(block.GetHash(), block.nBits, chainman.GetConsensus()) && !chainman.m_interrupt) {
++    // KAT: mine RandomX directly under the tip-resolved seed.
++    uint256 seed_key;
++    {
++        LOCK(cs_main);
++        const CBlockIndex* tip = chainman.ActiveChain().Tip();
++        const int height = tip ? tip->nHeight + 1 : 0;
++        const CBlockIndex* seed_index = tip ? tip->GetAncestor(RandomXSeedHeight(height)) : nullptr;
++        seed_key = seed_index ? seed_index->GetBlockHash() : chainman.GetConsensus().hashGenesisBlock;
++    }
++    while (max_tries > 0 && block.nNonce < std::numeric_limits<uint32_t>::max() && !CheckProofOfWorkHeader(block, seed_key, chainman.GetConsensus()) && !chainman.m_interrupt) {
+         ++block.nNonce;
+         --max_tries;
+     }
+diff --git a/src/validation.cpp b/src/validation.cpp
+index a1ac4e1..e1cffa1 100644
+--- a/src/validation.cpp
++++ b/src/validation.cpp
+@@ -38,6 +38,7 @@
+ #include <policy/settings.h>
+ #include <policy/truc_policy.h>
+ #include <pow.h>
++#include <randomx_pow.h>
+ #include <primitives/block.h>
+ #include <primitives/transaction.h>
+ #include <random.h>
+@@ -1944,9 +1945,11 @@ CAmount GetBlockSubsidy(int nHeight, const Consensus::Params& consensusParams)
+     if (halvings >= 64)
+         return 0;
+ 
+-    CAmount nSubsidy = 50 * COIN;
+-    // Subsidy is cut in half every 210,000 blocks which will occur approximately every 4 years.
++    CAmount nSubsidy = 12375 * COIN / 1000; // KAT: 12.375 KAT
+     nSubsidy >>= halvings;
++    if (consensusParams.IsPremineTrancheHeight(nHeight)) {
++        nSubsidy += consensusParams.nPremineTrancheAmount * COIN;
++    }
+     return nSubsidy;
+ }
+ 
+@@ -2722,6 +2725,23 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state,
+              Ticks<MillisecondsDouble>(m_chainman.time_connect) / m_chainman.num_blocks_total);
+ 
+     CAmount blockReward = nFees + GetBlockSubsidy(pindex->nHeight, params.GetConsensus());
++    // KAT premine D13-C: tranche heights must pay >= tranche amount in
++    // total to the locked Taproot script (separate or merged output;
++    // exact output-matching rule is not public, see SPEC.md).
++    if (params.GetConsensus().IsPremineTrancheHeight(pindex->nHeight) && state.IsValid()) {
++        static const CScript premine_script = CScript()
++            << OP_1 << std::vector<unsigned char>{
++                0x07,0x8e,0x8a,0x10,0x4e,0xf2,0x98,0xa8,0x97,0x80,0xab,0x83,0xf8,0xa8,0x1a,0xc4,
++                0x1d,0x66,0xcb,0x34,0x5c,0xaa,0xf5,0x89,0x99,0x7f,0x00,0x0b,0x4a,0xb2,0x65,0x2a};
++        CAmount paid{0};
++        for (const auto& out : block.vtx[0]->vout) {
++            if (out.scriptPubKey == premine_script) paid += out.nValue;
++        }
++        if (paid < params.GetConsensus().nPremineTrancheAmount * COIN) {
++            state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-premine-tranche",
++                          strprintf("premine tranche missing (paid=%d)", paid));
++        }
++    }
+     if (block.vtx[0]->GetValueOut() > blockReward && state.IsValid()) {
+         state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-cb-amount",
+                       strprintf("coinbase pays too much (actual=%d vs limit=%d)", block.vtx[0]->GetValueOut(), blockReward));
+@@ -3955,9 +3975,13 @@ void ChainstateManager::ReceivedBlockTransactions(const CBlock& block, CBlockInd
+ 
+ static bool CheckBlockHeader(const CBlockHeader& block, BlockValidationState& state, const Consensus::Params& consensusParams, bool fCheckPOW = true)
+ {
+-    // Check proof of work matches claimed amount
+-    if (fCheckPOW && !CheckProofOfWork(block.GetHash(), block.nBits, consensusParams))
+-        return state.Invalid(BlockValidationResult::BLOCK_INVALID_HEADER, "high-hash", "proof of work failed");
++    // KAT: context-free check only (auxpow flag + target range). The
++    // RandomX hash itself is seed-aware and verified contextually in
++    // ContextualCheckBlockHeader once the parent (hence seed) is known.
++    if (block.nVersion & (1 << 8))
++        return state.Invalid(BlockValidationResult::BLOCK_INVALID_HEADER, "bad-auxpow", "auxpow-flagged version rejected");
++    if (fCheckPOW && !DeriveTarget(block.nBits, consensusParams.powLimit))
++        return state.Invalid(BlockValidationResult::BLOCK_INVALID_HEADER, "high-hash", "proof of work target out of range");
+ 
+     return true;
+ }
+@@ -4149,8 +4173,24 @@ std::vector<unsigned char> ChainstateManager::GenerateCoinbaseCommitment(CBlock&
+ 
+ bool HasValidProofOfWork(const std::vector<CBlockHeader>& headers, const Consensus::Params& consensusParams)
+ {
+-    return std::all_of(headers.cbegin(), headers.cend(),
+-            [&](const auto& header) { return CheckProofOfWork(header.GetHash(), header.nBits, consensusParams);});
++    // KAT: seed-aware when the batch starts right after genesis (heights
++    // known); otherwise cheap target-range/auxpow pre-check only -- full
++    // RandomX verification happens in AcceptBlockHeader per header.
++    if (!headers.empty() && headers.front().hashPrevBlock == consensusParams.hashGenesisBlock) {
++        std::vector<uint256> hashes;
++        hashes.reserve(headers.size() + 1);
++        hashes.push_back(consensusParams.hashGenesisBlock);
++        for (size_t i = 0; i < headers.size(); ++i) {
++            const int height = static_cast<int>(i) + 1;
++            const uint256& seed = hashes.at(RandomXSeedHeight(height));
++            if (!CheckProofOfWorkHeader(headers[i], seed, consensusParams)) return false;
++            hashes.push_back(headers[i].GetHash());
++        }
++        return true;
++    }
++    return std::all_of(headers.cbegin(), headers.cend(), [&](const auto& header) {
++        return !(header.nVersion & (1 << 8)) && DeriveTarget(header.nBits, consensusParams.powLimit).has_value();
++    });
+ }
+ 
+ bool IsBlockMutated(const CBlock& block, bool check_witness_root)
+@@ -4203,7 +4243,7 @@ arith_uint256 CalculateClaimedHeadersWork(std::span<const CBlockHeader> headers)
+  *  in ConnectBlock().
+  *  Note that -reindex-chainstate skips the validation that happens here!
+  */
+-static bool ContextualCheckBlockHeader(const CBlockHeader& block, BlockValidationState& state, BlockManager& blockman, const ChainstateManager& chainman, const CBlockIndex* pindexPrev) EXCLUSIVE_LOCKS_REQUIRED(::cs_main)
++static bool ContextualCheckBlockHeader(const CBlockHeader& block, BlockValidationState& state, BlockManager& blockman, const ChainstateManager& chainman, const CBlockIndex* pindexPrev, bool fCheckPOW = true) EXCLUSIVE_LOCKS_REQUIRED(::cs_main)
+ {
+     AssertLockHeld(::cs_main);
+     assert(pindexPrev != nullptr);
+@@ -4213,6 +4253,13 @@ static bool ContextualCheckBlockHeader(const CBlockHeader& block, BlockValidatio
+     const Consensus::Params& consensusParams = chainman.GetConsensus();
+     if (block.nBits != GetNextWorkRequired(pindexPrev, &block, consensusParams))
+         return state.Invalid(BlockValidationResult::BLOCK_INVALID_HEADER, "bad-diffbits", "incorrect proof of work");
++    if (block.nVersion & (1 << 8))
++        return state.Invalid(BlockValidationResult::BLOCK_INVALID_HEADER, "bad-auxpow", "auxpow-flagged version rejected");
++    if (fCheckPOW) {
++        const CBlockIndex* seed_index = pindexPrev->GetAncestor(RandomXSeedHeight(nHeight));
++        if (!seed_index || !CheckProofOfWorkHeader(block, seed_index->GetBlockHash(), consensusParams))
++            return state.Invalid(BlockValidationResult::BLOCK_INVALID_HEADER, "high-hash", "RandomX proof of work failed");
++    }
+ 
+     // Check against checkpoints
+     if (chainman.m_options.checkpoints_enabled) {
+@@ -4671,7 +4718,7 @@ bool TestBlockValidity(BlockValidationState& state,
+     indexDummy.phashBlock = &block_hash;
+ 
+     // NOTE: CheckBlockHeader is called by CheckBlock
+-    if (!ContextualCheckBlockHeader(block, state, chainstate.m_blockman, chainstate.m_chainman, pindexPrev)) {
++    if (!ContextualCheckBlockHeader(block, state, chainstate.m_blockman, chainstate.m_chainman, pindexPrev, fCheckPOW)) {
+         LogError("%s: Consensus::ContextualCheckBlockHeader: %s\n", __func__, state.ToString());
+         return false;
+     }
+diff --git a/src/versionbits.cpp b/src/versionbits.cpp
+index fa9d1fe..ed528f0 100644
+--- a/src/versionbits.cpp
++++ b/src/versionbits.cpp
+@@ -225,6 +225,10 @@ uint32_t VersionBitsCache::Mask(const Consensus::Params& params, Consensus::Depl
+ int32_t VersionBitsCache::ComputeBlockVersion(const CBlockIndex* pindexPrev, const Consensus::Params& params)
+ {
+     LOCK(m_mutex);
++    // KAT templates: plain version 4 before height 2048, BIP9 top-bits
++    // (0x20000000, no deployment bits) from 2048 -- live-chain evidence.
++    const int nHeight = pindexPrev ? pindexPrev->nHeight + 1 : 0;
++    return nHeight >= 2048 ? int32_t(VERSIONBITS_TOP_BITS) : 4;
+     int32_t nVersion = VERSIONBITS_TOP_BITS;
+ 
+     for (int i = 0; i < (int)Consensus::MAX_VERSION_BITS_DEPLOYMENTS; i++) {

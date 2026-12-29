@@ -1,0 +1,16 @@
+[Unit]
+Description=KAT node snapshot watcher (1000 blocks / 6h, retain 3)
+After=network-online.target katd.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=__KAT_USER__
+ExecStart=/usr/bin/python3 __KAT_INSTALL_DIR__/kat_recovery.py --config __KAT_INSTALL_DIR__/config.json daemon-watch --poll 60
+Restart=always
+RestartSec=30
+Nice=10
+IOSchedulingClass=idle
+
+[Install]
+WantedBy=multi-user.target

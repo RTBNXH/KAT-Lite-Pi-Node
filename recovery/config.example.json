@@ -1,0 +1,30 @@
+{
+  "datadir": "~/.kat",
+  "chain": "test",
+  "chain_subdir": "testnet3",
+  "snapshot_dir": "~/.kat/snapshots",
+  "rpc_host": "127.0.0.1",
+  "rpc_port": 19332,
+  "role": "pi",
+  "block_interval": 1000,
+  "time_interval_s": 21600,
+  "retain": 3,
+  "max_snapshot_bytes": 0,
+  "max_total_bytes": 0,
+  "min_free_bytes": 268435456,
+  "addnodes": [
+    "testnet-seed.8ie8ieengine.xyz:19333"
+  ],
+  "restart_command": [
+    "systemctl",
+    "start",
+    "katd"
+  ],
+  "stop_command": [
+    "systemctl",
+    "stop",
+    "katd"
+  ],
+  "verify_on_startup": true,
+  "allow_peer_snapshot": false
+}

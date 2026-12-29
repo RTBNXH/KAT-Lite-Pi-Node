@@ -1,0 +1,20 @@
+# KAT testnet node (Raspberry Pi) — testnet coins have NO value.
+# Copy to ~/.kat/kat.conf. RPC is loopback-only: never expose it.
+chain=test
+server=1
+listen=1
+txindex=1
+dnsseed=1
+fixedseeds=0
+discover=0
+upnp=0
+maxconnections=32
+fallbackfee=0.0001
+[test]
+bind=0.0.0.0:19333
+port=19333
+rpcbind=127.0.0.1
+rpcallowip=127.0.0.1
+rpcport=19332
+addnode=testnet-seed.8ie8ieengine.xyz:19333
+v2transport=0

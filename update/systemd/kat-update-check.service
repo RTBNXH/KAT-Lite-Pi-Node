@@ -1,0 +1,8 @@
+[Unit]
+Description=KAT node update check (notify only, never installs)
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=__KAT_USER__
+ExecStart=/usr/bin/python3 __KAT_INSTALL_DIR__/kat_update.py --config __KAT_INSTALL_DIR__/config.json check
