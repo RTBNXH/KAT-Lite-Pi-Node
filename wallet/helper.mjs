@@ -64,6 +64,11 @@ async function main() {
         out({ ok: true, address: req.address,
           balanceKat: satToKat(meta.balanceSat || 0),
           spendableKat: satToKat(meta.spendableSat || 0),
+          // Katoshi (display unit; 1 KAT = 100,000,000 Katoshi).
+          // Null when the gateway did not report integer Katoshi —
+          // the GUI labels that UNKNOWN, never invents a value.
+          balanceSat: Number.isSafeInteger(meta.balanceSat) ? meta.balanceSat : null,
+          spendableSat: Number.isSafeInteger(meta.spendableSat) ? meta.spendableSat : null,
           utxos: utxos.length, indexerHeight: meta.indexerHeight ?? null });
         break;
       }
@@ -97,6 +102,15 @@ async function main() {
       }
       case 'sign':   // sign only; GUI broadcasts via local katd RPC
       case 'send': {
+        // Fail-closed asset/PSBT gate (KATRUNES selector): only plain
+        // KAT has a verified signing path here. A non-KAT asset
+        // (KatRunes/Katordinals/KATLAS/characters/domains) or any
+        // PSBT blocks before keys are touched — protected UTXOs are
+        // never spent as plain KAT. Internal field names unchanged.
+        if (req.psbt || req.psbtHex) throw new Error('PSBT_SIGNING_NOT_VERIFIED_FAIL_CLOSED');
+        if (req.asset !== undefined && req.asset !== 'kat') {
+          throw new Error('ASSET_SEND_NOT_VERIFIED_FAIL_CLOSED:' + String(req.asset).slice(0, 40));
+        }
         if (!decodeTaproot(req.destination, 'tkat')) throw new Error('BAD_DESTINATION_ADDRESS');
         const amountSat = Math.round(Number(req.amountSat));
         const feeRate = Number(req.feeRateSatPerVb || 1);

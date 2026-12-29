@@ -212,6 +212,7 @@ class App(tk.Tk):
         self._build_statusbar()
         self.panels = {}
         for name, builder in [("overview", self._panel_overview),
+                              ("assets", self._panel_assets),
                               ("send", self._panel_send),
                               ("transactions", self._panel_transactions),
                               ("contacts", self._panel_contacts),
@@ -332,7 +333,8 @@ class App(tk.Tk):
         side.pack_propagate(False)
         self.nav_btns = {}
         for key, icon, label in [("overview", "⌂", "OVERVIEW"),
-                                 ("send", "➤", "SEND KAT"),
+                                 ("assets", "◆", "ASSETS"),
+                                 ("send", "➤", "SEND"),
                                  ("transactions", "☰", "TRANSACTIONS"),
                                  ("contacts", "◉", "CONTACTS"),
                                  ("node", "⬢", "NODE"),
@@ -360,6 +362,8 @@ class App(tk.Tk):
         for k, b in self.nav_btns.items():
             b.configure(bg=ACCENT if k == key else SIDE,
                         fg="white" if k == key else "#3c4046")
+        if key == "assets":
+            self._refresh_assets()
         if key == "transactions":
             self._refresh_transactions()
         if key == "miner":
@@ -519,14 +523,17 @@ class App(tk.Tk):
             if "balanceSat" in r:  # local katd (integer Katoshi, no float)
                 self.top_balance.set(f"{format_kat(r['balanceSat'])} KAT")
                 self.ov_balance.set(
-                    f"Balance {format_kat(r['balanceSat'])} KAT · UTXOs {r['utxos']} · "
+                    f"Balance {format_kat(r['balanceSat'])} KAT "
+                    f"({r['balanceSat']:,} Katoshi) · UTXOs {r['utxos']} · "
                     f"height {r.get('height')} · source: {r.get('source')} "
                     f"(spendable is decided at send time by local + "
                     f"classification cross-check)")
             else:  # labeled gateway fallback
                 self.top_balance.set(f"{r['balanceKat']} KAT")
+                _sat = r.get("balanceSat")
+                _katoshi = f" ({_sat:,} Katoshi)" if isinstance(_sat, int) else " (Katoshi UNKNOWN)"
                 self.ov_balance.set(
-                    f"Balance {r['balanceKat']} KAT · spendable {r['spendableKat']} · "
+                    f"Balance {r['balanceKat']} KAT{_katoshi} · spendable {r['spendableKat']} KAT · "
                     f"UTXOs {r['utxos']} · gateway height {r.get('indexerHeight')} · "
                     f"source: {r.get('source', 'gateway')}")
         else:
@@ -629,6 +636,7 @@ class App(tk.Tk):
         self.address = address
         self.top_addr.set(address)
         self._poll_balance_now()
+        self._refresh_assets()
         self._refresh_transactions()
         self._miner_refresh_labels()
 
@@ -725,29 +733,122 @@ class App(tk.Tk):
         self._run_async("wallet",
             lambda: call_helper({"cmd": "unlock", "password": pw, "vault": vault}), done)
 
+    # ---------- Assets (KATRUNES display; testnet only) ----------
+    def _panel_assets(self, f):
+        tk.Label(f, text="Assets (testnet)", bg=PANEL, fg=TEXT,
+                 font=(FONT, 16, "bold")).pack(anchor="w", padx=18, pady=(14, 4))
+        tk.Label(f, text="KAT · KATRUNES · Katordinals · KATLAS plots · "
+                         "Characters · Domains (.kat/.kom/.rom/.8ie). "
+                         "From your local katd UTXO set cross-checked with "
+                         "gateway classification; missing data shows "
+                         "UNKNOWN, never zero. 1 KAT = 100,000,000 Katoshi.",
+                 bg=PANEL, fg=MUTED, font=(FONT, 9), wraplength=860,
+                 justify="left").pack(anchor="w", padx=18)
+        grid = tk.Frame(f, bg=PANEL)
+        grid.pack(fill="both", expand=True, padx=18, pady=10)
+        grid.grid_columnconfigure(0, weight=1)
+        grid.grid_columnconfigure(1, weight=1)
+        self.asset_card_vars = {}
+        for i, (key, label) in enumerate(wallet_core.ASSET_CATEGORIES):
+            card = tk.Frame(grid, bg="#fafbfc", highlightbackground=LINE,
+                            highlightthickness=1)
+            card.grid(row=i // 2, column=i % 2, sticky="nsew",
+                      padx=4, pady=4)
+            tk.Label(card, text=label, bg="#fafbfc", fg=MUTED,
+                     font=(FONT, 9, "bold")).pack(anchor="w", padx=10, pady=(8, 0))
+            value = tk.StringVar(value="UNKNOWN")
+            tk.Label(card, textvariable=value, bg="#fafbfc", fg=TEXT,
+                     font=(FONT, 15, "bold")).pack(anchor="w", padx=10)
+            detail = tk.StringVar(value="Unlock a wallet to load inventory.")
+            tk.Label(card, textvariable=detail, bg="#fafbfc", fg=MUTED,
+                     font=(FONT, 8), wraplength=380,
+                     justify="left").pack(anchor="w", padx=10, pady=(0, 8))
+            self.asset_card_vars[key] = (value, detail)
+        self.assets_warning = tk.StringVar(value="")
+        tk.Label(f, textvariable=self.assets_warning, bg=PANEL, fg=RED,
+                 font=(FONT, 9, "bold"), wraplength=860,
+                 justify="left").pack(anchor="w", padx=18)
+        ttk.Button(f, text="Refresh assets",
+                   command=self._refresh_assets).pack(anchor="w", padx=18, pady=8)
+
+    def _assets_work(self, addr):
+        """Worker: local katd UTXOs ∩ gateway classification. Either
+        side failing yields UNKNOWN cards (fail-closed, no fake zero)."""
+        local = classified = None
+        height = None
+        errors = []
+        try:
+            local, _total, height = local_utxos(addr)
+        except Exception as e:
+            errors.append("local katd: " + rpc_error_text(e))
+        r = call_helper({"cmd": "utxos", "address": addr}, 30)
+        if r.get("ok"):
+            classified = r.get("utxos")
+        else:
+            errors.append("gateway classification: " + str(r.get("error", "?")))
+        return wallet_core.build_asset_inventory(
+            local, classified, chain_height=height,
+            source_error="; ".join(errors) or None)
+
+    def _refresh_assets(self):
+        if not hasattr(self, "asset_card_vars"):
+            return
+        if not self.address:
+            inv = wallet_core.build_asset_inventory(None, None)
+            self._on_assets(inv)
+            return
+        addr = self.address
+        self._run_async("assets", lambda: self._assets_work(addr),
+                        self._on_assets)
+
+    def _on_assets(self, inv):
+        if not isinstance(inv, dict) or "cards" not in inv:
+            inv = wallet_core.build_asset_inventory(
+                None, None, source_error=str(inv))
+        for card in inv["cards"]:
+            value, detail = self.asset_card_vars[card["key"]]
+            value.set(card["display"])
+            detail.set(card["detail"])
+        lines = list(inv.get("warnings") or [])
+        lines += (inv.get("protected") or [])[:8]
+        self.assets_warning.set("\n".join(lines))
+
     # ---------- Send ----------
     def _panel_send(self, f):
-        tk.Label(f, text="Send KAT (testnet)", bg=PANEL, fg=TEXT,
+        tk.Label(f, text="Send (testnet)", bg=PANEL, fg=TEXT,
                  font=(FONT, 16, "bold")).pack(anchor="w", padx=18, pady=(14, 4))
-        tk.Label(f, text="Signed locally, broadcast via your local katd "
-                         "(gateway witness gate retained). Protected "
-                         "inscription/rune/rare-sat/unclassified UTXOs are "
-                         "excluded by local cross-check, fail-closed.",
+        tk.Label(f, text="Pick an asset first. Only plain KAT can be sent "
+                         "from this wallet today: KATRUNES/Katordinals/"
+                         "KATLAS/character/domain transfers have no verified "
+                         "PSBT/signing builder here and block fail-closed "
+                         "(protected UTXOs stay untouched). KAT is signed "
+                         "locally and broadcast via your local katd "
+                         "(gateway witness gate retained); protected "
+                         "KatRune/Katordinal/Rare KAT/unclassified UTXOs are "
+                         "excluded by local cross-check.",
                  bg=PANEL, fg=MUTED, font=(FONT, 9)).pack(anchor="w", padx=18)
         grid = tk.Frame(f, bg=PANEL); grid.pack(anchor="w", padx=18, pady=14)
-        tk.Label(grid, text="Contact:", bg=PANEL, fg=TEXT, font=(FONT, 10)).grid(row=0, column=0, sticky="e", pady=4)
+        tk.Label(grid, text="Asset:", bg=PANEL, fg=TEXT, font=(FONT, 10)).grid(row=0, column=0, sticky="e", pady=4)
+        self.send_asset = ttk.Combobox(
+            grid, width=40, state="readonly",
+            values=[label for _k, label in wallet_core.ASSET_CATEGORIES])
+        self.send_asset.set(wallet_core.ASSET_LABELS["kat"])
+        self.send_asset.grid(row=0, column=1, sticky="w", pady=4)
+        self.send_asset.bind("<<ComboboxSelected>>", self._asset_picked)
+        tk.Label(grid, text="Contact:", bg=PANEL, fg=TEXT, font=(FONT, 10)).grid(row=1, column=0, sticky="e", pady=4)
         self.send_contact = ttk.Combobox(grid, width=40, state="readonly")
-        self.send_contact.grid(row=0, column=1, sticky="w", pady=4)
+        self.send_contact.grid(row=1, column=1, sticky="w", pady=4)
         self.send_contact.bind("<<ComboboxSelected>>", self._contact_picked)
-        tk.Label(grid, text="To (tkat1p…):", bg=PANEL, fg=TEXT, font=(FONT, 10)).grid(row=1, column=0, sticky="e", pady=4)
-        self.send_to = ttk.Entry(grid, width=64); self.send_to.grid(row=1, column=1, pady=4)
-        tk.Label(grid, text="Amount (KAT):", bg=PANEL, fg=TEXT, font=(FONT, 10)).grid(row=2, column=0, sticky="e", pady=4)
-        self.send_amt = ttk.Entry(grid, width=22); self.send_amt.grid(row=2, column=1, sticky="w", pady=4)
-        tk.Label(grid, text="Fee rate (Katoshi/vB):", bg=PANEL, fg=TEXT, font=(FONT, 10)).grid(row=3, column=0, sticky="e", pady=4)
+        tk.Label(grid, text="To (tkat1p…):", bg=PANEL, fg=TEXT, font=(FONT, 10)).grid(row=2, column=0, sticky="e", pady=4)
+        self.send_to = ttk.Entry(grid, width=64); self.send_to.grid(row=2, column=1, pady=4)
+        tk.Label(grid, text="Amount (KAT; 1 KAT = 100,000,000 Katoshi):", bg=PANEL, fg=TEXT, font=(FONT, 10)).grid(row=3, column=0, sticky="e", pady=4)
+        self.send_amt = ttk.Entry(grid, width=22); self.send_amt.grid(row=3, column=1, sticky="w", pady=4)
+        tk.Label(grid, text="Fee rate (Katoshi/vB):", bg=PANEL, fg=TEXT, font=(FONT, 10)).grid(row=4, column=0, sticky="e", pady=4)
         self.send_fee = ttk.Entry(grid, width=22); self.send_fee.insert(0, "1")
-        self.send_fee.grid(row=3, column=1, sticky="w", pady=4)
-        ttk.Button(f, text="Send KAT", style="Accent.TButton",
-                   command=self.send).pack(anchor="w", padx=18, pady=8)
+        self.send_fee.grid(row=4, column=1, sticky="w", pady=4)
+        self.send_button = ttk.Button(f, text="Send KAT", style="Accent.TButton",
+                                      command=self.send)
+        self.send_button.pack(anchor="w", padx=18, pady=8)
         self.send_result = tk.StringVar(value="")
         tk.Label(f, textvariable=self.send_result, bg=PANEL, fg=TEXT,
                  font=(FONT, 10), wraplength=720, justify="left").pack(anchor="w", padx=18)
@@ -758,7 +859,33 @@ class App(tk.Tk):
             if f"{c['label']} — {c['address']}" == label:
                 self.send_to.delete(0, "end"); self.send_to.insert(0, c["address"])
 
+    def _selected_asset_key(self):
+        label = self.send_asset.get() if hasattr(self, "send_asset") else "KAT"
+        for key, text in wallet_core.ASSET_CATEGORIES:
+            if text == label:
+                return key
+        return None  # UNKNOWN selection blocks fail-closed
+
+    def _asset_picked(self, _e=None):
+        decision = wallet_core.asset_send_decision(self._selected_asset_key())
+        if decision["allowed"]:
+            self.send_button.configure(text="Send KAT")
+            self.send_result.set("")
+        else:
+            label = wallet_core.ASSET_LABELS.get(
+                self._selected_asset_key(), "UNKNOWN")
+            self.send_button.configure(text="Send " + label + " (blocked)")
+            self.send_result.set("⚠ " + decision["reason"])
+
     def send(self):
+        # Asset/PSBT gate first: non-KAT selections block before any
+        # witness probe, password prompt, signing, or broadcast.
+        decision = wallet_core.asset_send_decision(self._selected_asset_key())
+        if not decision["allowed"]:
+            self.send_result.set("❌ Send blocked: " + decision["reason"])
+            messagebox.showerror("Send blocked (fail-closed)",
+                                 decision["reason"])
+            return
         vault = self._load_vault()
         if not vault:
             return
@@ -802,7 +929,7 @@ class App(tk.Tk):
                 + "\n\nNo transaction was signed or broadcast.")
             return
         if not messagebox.askyesno("Confirm send (TESTNET)",
-                f"Send {format_kat(amount_sat)} KAT\nto {dest}\nfee rate {fee_rate} Katoshi/vB?\n\n"
+                f"Send {format_kat(amount_sat)} KAT ({amount_sat:,} Katoshi)\nto {dest}\nfee rate {fee_rate} Katoshi/vB?\n\n"
                 "Signed locally, broadcast via your local katd. "
                 "This is a real testnet transaction."):
             return
@@ -851,7 +978,7 @@ class App(tk.Tk):
         spendable, excluded = wallet_core.spendable_local_utxos(
             local, classified.get("utxos"), chain_height=height)
         signed = call_helper(
-            {"cmd": "sign", "password": pw, "vault": vault,
+            {"cmd": "sign", "asset": "kat", "password": pw, "vault": vault,
              "destination": dest, "amountSat": amount_sat,
              "feeRateSatPerVb": str(fee_rate), "utxos": spendable})
         if not signed.get("ok"):

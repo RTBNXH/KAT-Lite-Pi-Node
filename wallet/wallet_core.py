@@ -17,8 +17,8 @@ without Tk, a node, or a network:
 - Local-RPC UTXO cross-check (KAT-2026-007/015): a UTXO is spendable
   only if the local katd UTXO set (scantxoutset) contains it AND the
   gateway classification for the same outpoint carries explicit
-  classification evidence and no protection flag (rare-sat, push-
-  envelope, inscription, rune, domain, unclassified, ...). Anything
+  classification evidence and no protection flag (Rare KAT, push-
+  envelope, Katordinal, KatRune, domain, unclassified, ...). Anything
   missing on either side fails closed.
 """
 import json
@@ -254,7 +254,7 @@ def _non_empty(v):
 def classification_protected(u):
     """True if gateway classification marks this UTXO protected, or if
     classification evidence is missing (fail-closed, KAT-2026-015):
-    rare-sat / push-envelope / inscription / rune / domain / explicitly
+    Rare KAT / push-envelope / Katordinal / KatRune / domain / explicitly
     unclassified / flag-stripped responses are never spendable."""
     if not isinstance(u, dict):
         return True
@@ -586,3 +586,291 @@ def topbar_layout(width):
             "address_wrap": max(300, w - 430),
             "balance_wrap": 340,
             "sidebar_width": 170}
+
+
+# ---------- asset inventory + send selector (KATRUNES, 2026-12-29) ----------
+# Display rename only: user-facing "KATRUNES / KatRune"; gateway JSON
+# fields (runes, runeBalances, runeId, ...) and protocol encoding are
+# unchanged. Inventory is derived ONLY from the intersection of the
+# local katd UTXO set (scantxoutset) and gateway classification for
+# the same outpoints. Missing local data, missing classification, a
+# value mismatch, or an unrecognized asset shape is UNKNOWN — never
+# rendered as zero and never invented. Non-KAT assets have no verified
+# transfer/PSBT builder in this wallet, so selecting one blocks
+# signing fail-closed; protected UTXOs are never spent as plain KAT.
+DOMAIN_SUFFIXES = (".kat", ".kom", ".rom", ".8ie")
+ASSET_CATEGORIES = (
+    ("kat", "KAT"),
+    ("katrunes", "KATRUNES"),
+    ("katordinals", "Katordinals"),
+    ("katlas", "KATLAS plots"),
+    ("characters", "Characters"),
+    ("domains", "Domains (.kat/.kom/.rom/.8ie)"),
+)
+ASSET_LABELS = dict(ASSET_CATEGORIES)
+
+
+def _clean_label(v, limit=80):
+    if isinstance(v, bool) or v is None:
+        return None
+    s = str(v).strip()
+    if not s:
+        return None
+    s = "".join(c if c.isprintable() else "?" for c in s)
+    return s[:limit]
+
+
+def _entries(v):
+    """Normalize a classification asset field to a list of entries.
+    Dict -> [{name: key, amount: value}] (runeBalances shape)."""
+    if isinstance(v, dict):
+        return [{"name": k, "amount": val} for k, val in v.items()]
+    if isinstance(v, (list, tuple)):
+        return list(v)
+    if v is None or v is False:
+        return []
+    return [v]
+
+
+def _entry_name(e, keys=("name", "domain", "hostname", "title", "label",
+                         "id", "inscriptionId", "runeId", "plotId")):
+    if isinstance(e, dict):
+        for k in keys:
+            name = _clean_label(e.get(k))
+            if name:
+                return name
+        return None
+    return _clean_label(e)
+
+
+def _domain_suffix(name):
+    low = (name or "").lower()
+    for suffix in DOMAIN_SUFFIXES:
+        if low.endswith(suffix) and len(low) > len(suffix):
+            return suffix
+    return None
+
+
+def _classify_entry(e, default):
+    """Bucket one inscription-like entry by explicit metadata only.
+    No metadata -> the default bucket (Katordinals for inscriptions);
+    a domain suffix always wins so .kat/.kom/.rom/.8ie names land on
+    the Domains card even when carried as inscriptions."""
+    name = _entry_name(e)
+    if _domain_suffix(name):
+        return "domains", name
+    if isinstance(e, dict):
+        meta = " ".join(str(e.get(k) or "") for k in
+                        ("type", "kind", "category", "collection",
+                         "assetType", "name", "title")).lower()
+        if "katlas" in meta or "plot" in meta or e.get("plotId") is not None:
+            return "katlas", name
+        if "character" in meta or e.get("characterId") is not None:
+            return "characters", name
+    return default, name
+
+
+def _utxo_assets(u):
+    """(items, unknown_reasons) for one classified gateway UTXO.
+    items: [(category_key, display_text)]. Unrecognized non-empty
+    asset fields yield UNKNOWN reasons, not guesses."""
+    items, unknown = [], []
+    # KATRUNES: runeBalances / runes (JSON field names unchanged).
+    for field in ("runeBalances", "runes", "katrunes", "katRuneBalances"):
+        for e in _entries(u.get(field)):
+            name = _entry_name(e)
+            amount = e.get("amount", e.get("balance")) if isinstance(e, dict) else None
+            if name is None:
+                unknown.append("KatRune entry without a name/id (UNKNOWN)")
+                continue
+            if isinstance(amount, int) and not isinstance(amount, bool):
+                # Divisibility is not in the classification payload:
+                # show raw units, never a converted/fake amount.
+                items.append(("katrunes",
+                              "%s — %s raw units (divisibility UNKNOWN)"
+                              % (name, format(amount, ","))))
+            elif amount is None:
+                items.append(("katrunes", "%s — amount UNKNOWN" % name))
+            else:
+                items.append(("katrunes",
+                              "%s — amount UNKNOWN (unrecognized shape)" % name))
+    # Ambiguous generic balances: protected, but not guessed as KatRunes
+    # unless an entry explicitly carries a KatRune id/name+amount shape.
+    for e in _entries(u.get("balances")):
+        if isinstance(e, dict) and (e.get("runeId") is not None
+                                    or e.get("rune") is not None):
+            name = _clean_label(e.get("rune") or e.get("runeId")
+                                or e.get("name"))
+            items.append(("katrunes", "%s — amount UNKNOWN" % (name or "UNKNOWN")))
+        elif e not in (None, False, "", [], {}):
+            unknown.append("unrecognized balances entry (UNKNOWN asset)")
+    # Katordinals / KATLAS plots / characters / domains carried as
+    # inscriptions, plus explicit per-category fields when present.
+    for field, default in (("inscriptions", "katordinals"),
+                           ("inscriptionIds", "katordinals"),
+                           ("katordinals", "katordinals"),
+                           ("katlas", "katlas"), ("katlasPlots", "katlas"),
+                           ("plots", "katlas"),
+                           ("characters", "characters"),
+                           ("character", "characters")):
+        for e in _entries(u.get(field)):
+            key, name = _classify_entry(e, default)
+            items.append((key, name or "UNKNOWN id"))
+    if u.get("inscribed") is True and not any(
+            k in ("katordinals", "katlas", "characters", "domains")
+            for k, _ in items):
+        items.append(("katordinals", "UNKNOWN id (inscribed flag only)"))
+    # Domains: explicit fields; only the four known suffixes count.
+    domain_values = list(_entries(u.get("domains")))
+    for field in ("domain", "katDomain", "domainName"):
+        if isinstance(u.get(field), str) and u[field].strip():
+            domain_values.append(u[field])
+    for e in domain_values:
+        name = _entry_name(e)
+        if name and _domain_suffix(name):
+            if ("domains", name) not in items:
+                items.append(("domains", name))
+        else:
+            unknown.append("domain-like entry %r with UNKNOWN suffix"
+                           % (name or "UNKNOWN"))
+    if (u.get("isDomain") is True or u.get("katDomain") is True) \
+            and not any(k == "domains" for k, _ in items):
+        items.append(("domains", "UNKNOWN name (domain flag only)"))
+    return items, unknown
+
+
+def _has_classification_evidence(u):
+    return isinstance(u, dict) and (
+        u.get("hasClassified") is True
+        or (isinstance(u.get("protected"), bool)
+            and isinstance(u.get("spendable"), bool)))
+
+
+def build_asset_inventory(local_utxos, classified_utxos,
+                          chain_height=None, source_error=None):
+    """Asset cards from local ∩ classified UTXOs. Either side None
+    (katd/gateway unreachable) -> UNKNOWN cards, no fake zeroes.
+    Returns {cards, warnings, protected, unknown_utxos,
+    total_kat_sat, spendable_kat_sat, source_error}."""
+    cards = {key: {"key": key, "label": label, "items": [],
+                   "count": None, "display": "UNKNOWN", "detail": ""}
+             for key, label in ASSET_CATEGORIES}
+    inv = {"cards": [cards[k] for k, _ in ASSET_CATEGORIES],
+           "warnings": [], "protected": [], "unknown_utxos": 0,
+           "total_kat_sat": None, "spendable_kat_sat": None,
+           "source_error": source_error}
+    if local_utxos is None or classified_utxos is None:
+        missing = "local katd" if local_utxos is None else "gateway classification"
+        for card in inv["cards"]:
+            card["detail"] = "%s unavailable — inventory UNKNOWN" % missing
+        inv["warnings"].append(
+            "⚠ Asset inventory UNKNOWN: %s unavailable. Nothing is "
+            "shown as zero; sends stay fail-closed." % missing)
+        if source_error:
+            inv["warnings"].append(str(source_error)[:240])
+        return inv
+    by_outpoint = {}
+    for u in classified_utxos or []:
+        if isinstance(u, dict) and isinstance(u.get("txid"), str):
+            by_outpoint[(u["txid"], u.get("vout"))] = u
+    total_sat = sum(u.get("valueSat") or 0 for u in local_utxos)
+    spendable, _excluded = spendable_local_utxos(
+        local_utxos, classified_utxos, chain_height=chain_height)
+    spendable_sat = sum(u.get("valueSat") or 0 for u in spendable)
+    inv["total_kat_sat"], inv["spendable_kat_sat"] = total_sat, spendable_sat
+    unknown = 0
+    for local in local_utxos:
+        key = (local.get("txid"), local.get("vout"))
+        gw = by_outpoint.get(key)
+        outpoint = "%s:%s" % (str(key[0])[:12], key[1])
+        if gw is None or gw.get("valueSat") != local.get("valueSat") \
+                or not _has_classification_evidence(gw) \
+                or gw.get("hasClassified") is False \
+                or gw.get("classified") is False \
+                or gw.get("classification") == "unclassified" \
+                or gw.get("unclassified") is True:
+            unknown += 1
+            inv["protected"].append(
+                "%s — UNKNOWN classification (protected, never spent)"
+                % outpoint)
+            continue
+        items, reasons = _utxo_assets(gw)
+        for cat, text in items:
+            cards[cat]["items"].append("%s · %s" % (text, outpoint))
+        for reason in reasons:
+            unknown += 1
+            inv["protected"].append("%s — %s (protected)" % (outpoint, reason))
+        if classification_protected(gw):
+            cats = sorted({ASSET_LABELS[c] for c, _ in items})
+            if any(_non_empty(gw.get(k)) for k in
+                   ("rareSat", "rareSats", "rare_sat")) \
+                    or gw.get("rareSatOnly") is True \
+                    or gw.get("isRareSat") is True:
+                cats.append("Rare KATs")
+            inv["protected"].append(
+                "%s — protected UTXO (%s; %s Katoshi locked, excluded "
+                "from plain KAT sends)"
+                % (outpoint, ", ".join(cats) if cats else "Rare KAT/"
+                   "push-envelope/locked/UNKNOWN",
+                   format(local.get("valueSat") or 0, ",")))
+    inv["unknown_utxos"] = unknown
+    kat = cards["kat"]
+    kat["count"] = len(local_utxos)
+    kat["display"] = "%d.%08d KAT" % (total_sat // SAT_PER_KAT,
+                                      total_sat % SAT_PER_KAT)
+    kat["detail"] = ("%s Katoshi total · %s Katoshi spendable as plain "
+                     "KAT · %s Katoshi in protected/UNKNOWN UTXOs"
+                     % (format(total_sat, ","), format(spendable_sat, ","),
+                        format(total_sat - spendable_sat, ",")))
+    for key, _label in ASSET_CATEGORIES[1:]:
+        card = cards[key]
+        n = len(card["items"])
+        card["count"] = n if unknown == 0 else None
+        if unknown and n == 0:
+            card["display"] = "UNKNOWN"
+        elif unknown:
+            card["display"] = "≥ %d · UNKNOWN" % n
+        else:
+            card["display"] = str(n)
+        card["detail"] = ("; ".join(card["items"][:6])
+                          + ("; …" if n > 6 else "")
+                          or ("none found in classified UTXOs"
+                              if unknown == 0 else
+                              "may be hidden in %d UNKNOWN UTXO(s)" % unknown))
+    if inv["protected"]:
+        inv["warnings"].append(
+            "⚠ %d protected/UNKNOWN UTXO(s) excluded from plain KAT "
+            "sends — KatRunes/Katordinals/KATLAS/characters/domains/"
+            "Rare KATs are never spent as KAT or used for fees."
+            % len(inv["protected"]))
+    if unknown:
+        inv["warnings"].append(
+            "⚠ %d UTXO(s) have UNKNOWN classification — asset counts "
+            "are lower bounds (UNKNOWN), not zeroes." % unknown)
+    return inv
+
+
+def asset_send_decision(asset_key, psbt=None):
+    """Fail-closed send gate for the asset selector. Only plain KAT
+    has a verified local signing path in this wallet (and it still
+    requires the gateway witness gate + protected-UTXO cross-check).
+    Any other asset, an unknown selection, or any PSBT supplied to
+    this wallet blocks before signing — no partial/fake transfer."""
+    if psbt:
+        return {"allowed": False, "asset": asset_key,
+                "reason": "PSBT signing is not verified in the Pi wallet "
+                          "— blocked fail-closed, nothing signed."}
+    if asset_key == "kat":
+        return {"allowed": True, "asset": "kat",
+                "reason": "Plain KAT: local signing after the witness "
+                          "gate and protected-UTXO cross-check."}
+    label = ASSET_LABELS.get(asset_key)
+    if label is None:
+        return {"allowed": False, "asset": asset_key,
+                "reason": "UNKNOWN asset selection — blocked fail-closed, "
+                          "nothing signed."}
+    return {"allowed": False, "asset": asset_key,
+            "reason": "%s transfer has no verified PSBT/signing builder "
+                      "in the Pi wallet yet — blocked fail-closed. The "
+                      "protected UTXO stays untouched; nothing was "
+                      "signed or broadcast." % label}
