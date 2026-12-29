@@ -79,7 +79,8 @@ def _rpc_once(method, params, timeout):
     body = json.dumps({"jsonrpc": "1.0", "id": "kat-lite",
                        "method": method, "params": params or []}).encode()
     req = urllib.request.Request(RPC_URL, data=body, headers={
-        "Content-Type": "text/plain", "Authorization": "Basic " + auth})
+        "Content-Type": "text/plain", "Authorization": "Basic " + auth,
+        "User-Agent": gateways_mod.USER_AGENT})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
             raw = r.read()
@@ -420,8 +421,10 @@ class App(tk.Tk):
         self.after(30000, self._poll_balance)
 
     def _poll_gateways(self):
-        # Display-only cross-check of gateway1/2/3 (30s, worker thread).
-        # Never changes the balance/send gateway; see gateways.py.
+        # Cross-check of gateway1/2/3 (30s, worker thread) for display;
+        # send() additionally re-probes fresh and blocks unless
+        # value_transfer_authorized (Phase A gate, see gateways.py).
+        # Never changes which gateway balance/send uses.
         self._run_async("gateways", lambda: gateways_mod.probe_all(),
                         self._on_gateways)
         self.after(30000, self._poll_gateways)
@@ -430,8 +433,9 @@ class App(tk.Tk):
         if not hasattr(self, "gateways_var"):
             return
         self.gateways_var.set(gateways_mod.format_list(state))
-        warn = state.get("state") in ("disagree", "down", "primary-down",
-                                      "single-source")
+        warn = (state.get("state") in ("disagree", "down", "primary-down",
+                                       "single-source")
+                or not state.get("value_transfer_authorized"))
         self.gateways_label.configure(fg=RED if warn else MUTED)
 
     def _on_balance(self, r):
@@ -616,6 +620,32 @@ class App(tk.Tk):
             messagebox.showerror("Send", f"Bad destination: {e}"); return
         if amount_sat < 330:
             messagebox.showerror("Send", "Minimum 0.00000330 KAT (330 Katoshi)."); return
+        # Phase A value-transfer gate (KAT-2026-011/022): fresh probe
+        # (never the 30s poll cache); block unless the primary agrees
+        # and every RAK witness is VERIFIED + bound to its status.
+        # Fetch failure / malformed / stale / disagreement / UNVERIFIED
+        # all fail closed with the named reason. Worker thread: the UI
+        # does not freeze on gateway timeouts.
+        self.send_result.set("Checking gateways before send…")
+        started = self._run_async(
+            "send-gate", lambda: gateways_mod.probe_all(),
+            lambda state: self._send_after_gate(state, vault, dest,
+                                                amount_sat, fee_rate))
+        if not started:
+            self.send_result.set("Gateway check already running — wait, then retry Send.")
+
+    def _send_after_gate(self, state, vault, dest, amount_sat, fee_rate):
+        if not isinstance(state, dict) or not state.get("value_transfer_authorized"):
+            reason = (state.get("value_transfer_block_reason")
+                      if isinstance(state, dict) else None) \
+                or (state.get("error") if isinstance(state, dict) else None) \
+                or "gateway state unverified"
+            self.send_result.set("❌ Send blocked: " + str(reason))
+            messagebox.showerror(
+                "Send blocked",
+                "Value transfer blocked (fail-closed):\n" + str(reason)
+                + "\n\nNo transaction was signed or broadcast.")
+            return
         if not messagebox.askyesno("Confirm send (TESTNET)",
                 f"Send {amount_sat/1e8:.8f} KAT\nto {dest}\nfee rate {fee_rate} Katoshi/vB?\n\n"
                 "This broadcasts a real testnet transaction."):
