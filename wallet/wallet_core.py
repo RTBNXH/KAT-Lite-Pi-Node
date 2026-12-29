@@ -17,7 +17,7 @@ without Tk, a node, or a network:
 - Local-RPC UTXO cross-check (KAT-2026-007/015): a UTXO is spendable
   only if the local katd UTXO set (scantxoutset) contains it AND the
   gateway classification for the same outpoint carries explicit
-  classification evidence and no protection flag (rare-sat, push-
+  classification evidence and no protection flag (Rare KAT, push-
   envelope, Katordinal, KatRune, domain, unclassified, ...). Anything
   missing on either side fails closed.
 """
@@ -254,7 +254,7 @@ def _non_empty(v):
 def classification_protected(u):
     """True if gateway classification marks this UTXO protected, or if
     classification evidence is missing (fail-closed, KAT-2026-015):
-    rare-sat / push-envelope / Katordinal / KatRune / domain / explicitly
+    Rare KAT / push-envelope / Katordinal / KatRune / domain / explicitly
     unclassified / flag-stripped responses are never spendable."""
     if not isinstance(u, dict):
         return True
@@ -802,10 +802,15 @@ def build_asset_inventory(local_utxos, classified_utxos,
             inv["protected"].append("%s — %s (protected)" % (outpoint, reason))
         if classification_protected(gw):
             cats = sorted({ASSET_LABELS[c] for c, _ in items})
+            if any(_non_empty(gw.get(k)) for k in
+                   ("rareSat", "rareSats", "rare_sat")) \
+                    or gw.get("rareSatOnly") is True \
+                    or gw.get("isRareSat") is True:
+                cats.append("Rare KATs")
             inv["protected"].append(
                 "%s — protected UTXO (%s; %s Katoshi locked, excluded "
                 "from plain KAT sends)"
-                % (outpoint, ", ".join(cats) if cats else "rare-sat/"
+                % (outpoint, ", ".join(cats) if cats else "Rare KAT/"
                    "push-envelope/locked/UNKNOWN",
                    format(local.get("valueSat") or 0, ",")))
     inv["unknown_utxos"] = unknown
@@ -836,7 +841,7 @@ def build_asset_inventory(local_utxos, classified_utxos,
         inv["warnings"].append(
             "⚠ %d protected/UNKNOWN UTXO(s) excluded from plain KAT "
             "sends — KatRunes/Katordinals/KATLAS/characters/domains/"
-            "rare-sat assets are never spent as KAT or used for fees."
+            "Rare KATs are never spent as KAT or used for fees."
             % len(inv["protected"]))
     if unknown:
         inv["warnings"].append(

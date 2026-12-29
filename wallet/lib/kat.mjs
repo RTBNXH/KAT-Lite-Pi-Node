@@ -504,7 +504,7 @@ export async function buildInscribe({ signer, inputs, contentType = 'text/plain;
 
 // ---------- coin selection (protected-UTXO exclusion) ----------
 function nonEmpty(v) { return Array.isArray(v) ? v.length > 0 : v && typeof v === 'object' ? Object.keys(v).length > 0 : !!v; }
-// KAT-2026-015: rare-sat-only, push-envelope and unclassified UTXOs are
+// KAT-2026-015: Rare-KAT-only, push-envelope and unclassified UTXOs are
 // protected exactly like inscribed ones, and classification evidence is
 // required — a flag-stripped gateway response (no hasClassified, no
 // protected/spendable booleans) fails closed, never spendable.

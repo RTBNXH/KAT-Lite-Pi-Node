@@ -824,7 +824,7 @@ class App(tk.Tk):
                          "(protected UTXOs stay untouched). KAT is signed "
                          "locally and broadcast via your local katd "
                          "(gateway witness gate retained); protected "
-                         "KatRune/Katordinal/rare-sat/unclassified UTXOs are "
+                         "KatRune/Katordinal/Rare KAT/unclassified UTXOs are "
                          "excluded by local cross-check.",
                  bg=PANEL, fg=MUTED, font=(FONT, 9)).pack(anchor="w", padx=18)
         grid = tk.Frame(f, bg=PANEL); grid.pack(anchor="w", padx=18, pady=14)

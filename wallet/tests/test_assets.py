@@ -105,6 +105,13 @@ def test_send_decision_fail_closed():
     # any PSBT blocks, even for KAT (no verified PSBT path here)
     assert wc.asset_send_decision("kat", psbt="cHNidP8=")["allowed"] is False
     assert "KATRUNES" in wc.asset_send_decision("katrunes")["reason"]
+    # Rare KATs display label (API rareSats field unchanged)
+    inv = wc.build_asset_inventory(
+        [local(1)],
+        [gw(1, rareSats=["uncommon"], protected=True, spendable=False)],
+        chain_height=5000)
+    assert any("Rare KATs" in x for x in inv["protected"]), inv["protected"]
+    assert inv["spendable_kat_sat"] == 0
     print("send decision fail-closed OK")
 
 if __name__ == "__main__":

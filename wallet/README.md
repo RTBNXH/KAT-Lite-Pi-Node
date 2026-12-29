@@ -23,7 +23,7 @@ polls every 5s, balance every 30s, results cached, duplicate polls deduped.
   3-position seed confirmation, local-RPC/classification UTXO cross-check.
 - `lib/kat.mjs`, `lib/gateway.mjs`, `lib/bip39-english.txt` — clean-room
   BIP39/32/86/340/341 signing, AES-GCM vault, protected-UTXO exclusion
-  (Katordinal/KatRune/domain/rare-sat/push-envelope/unclassified,
+  (Katordinal/KatRune/domain/Rare KAT/push-envelope/unclassified,
   classification evidence required — flag-stripped fails closed).
 - `assets/kat-emblem*.png` — panther emblem: top-bar logo, window icon,
   hicolor app icon, desktop shortcut + autostart `Icon=`.
@@ -76,9 +76,12 @@ katd autostarts via systemd.
   unrecognized asset shapes show **UNKNOWN** (counts become lower
   bounds), never a fake zero. KatRune amounts show raw units with
   divisibility UNKNOWN when classification carries no divisibility.
-  Protected/UNKNOWN UTXOs are listed as warnings. (Display rename only:
-  gateway JSON fields `runes`/`runeBalances`/`runeId` and protocol
-  encoding are unchanged.)
+  Protected/UNKNOWN UTXOs are listed as warnings. (Display renames only:
+  KATRUNES/KatRune and **Rare KATs** (unit: Katoshi; fee rate
+  Katoshi/vB — never sat/vB or KAT/vB on KAT surfaces; Bitcoin views
+  keep sat). Gateway JSON fields `runes`/`runeBalances`/`runeId` and
+  `rareSat`/`rareSats`/`rare_sat` aliases and protocol encoding are
+  unchanged.)
 - **Send** — pick an **asset** first (KAT / KATRUNES / Katordinals /
   KATLAS plots / Characters / Domains), then a contact or paste
   `tkat1p…`, amount in KAT (1 KAT = 100,000,000 Katoshi, Decimal-parsed
@@ -90,7 +93,7 @@ katd autostarts via systemd.
   transfer or PSBT builder exists here yet; protected UTXOs stay
   untouched. Spendable UTXOs = local katd UTXO set ∩
   gateway-classified UTXOs with explicit classification evidence and no
-  protection flag (Katordinal/KatRune/domain/rare-sat/push-envelope/
+  protection flag (Katordinal/KatRune/domain/Rare KAT/push-envelope/
   unclassified excluded locally, fail-closed). Signs locally and
   broadcasts via **local katd `sendrawtransaction`** — no gateway
   broadcast fallback. Before confirm/signing, Send fresh-probes all three
