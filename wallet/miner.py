@@ -311,10 +311,17 @@ class Miner:
                  "RandomX light mode, genesis seed.")
         extranonce = 0
         while not self.stop_event.is_set():
-            try:
-                template = self.rpc("getblocktemplate", [{"rules": ["segwit"]}], 30)
-            except Exception as e:
-                raise MinerError(f"getblocktemplate failed: {e}")
+            template = None
+            for attempt in range(13):
+                try:
+                    template = self.rpc("getblocktemplate", [{"rules": ["segwit"]}], 30)
+                    break
+                except Exception as e:
+                    if attempt >= 12:
+                        raise MinerError(f"getblocktemplate failed: {e}")
+                    self.log(f"Template fetch failed ({e}); retrying in 5s")
+                    if self.stop_event.wait(5):
+                        return
             height = template.get("height")
             if height and height >= 4096 and not getattr(self, "_seed_noted", False):
                 self._seed_noted = True
@@ -388,6 +395,21 @@ class Miner:
                 if rx:
                     rx.close()
 
+        # GBT longpoll watcher: wakes on new tip (hash-based, so
+        # same-height reorgs count) or material mempool fee change
+        # server-side; stale work stops instead of grinding to deadline.
+        lp_id = template.get("longpollid")
+        if lp_id:
+            def longpoll_watch():
+                try:
+                    fresh = self.rpc("getblocktemplate",
+                        [{"rules": ["segwit"], "longpollid": lp_id}], 120)
+                except Exception:
+                    return
+                if (fresh.get("previousblockhash") != template.get("previousblockhash")
+                        or fresh.get("coinbasevalue") != template.get("coinbasevalue")):
+                    done.set()
+            threading.Thread(target=longpoll_watch, daemon=True).start()
         threads = [threading.Thread(target=worker, args=(i,), daemon=True)
                    for i in range(self.threads)]
         for t in threads:
