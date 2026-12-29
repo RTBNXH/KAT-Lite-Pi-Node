@@ -409,7 +409,9 @@ t("send() fresh-probes gateways before confirm/sign",
 t("send() blocks with named reason, no sign/broadcast on block",
   "Send blocked" in send_src
   and "value_transfer_block_reason" in send_src
-  and send_src.index("Send blocked") < send_src.index('"cmd": "send"'))
+  and send_src.index("Send blocked") < send_src.index("_send_local")
+  and '"cmd": "sign"' in send_src
+  and "sendrawtransaction" in send_src)  # local broadcast, gate first
 t("wallet RPC fetch also carries explicit UA",
   '"User-Agent": gateways_mod.USER_AGENT' in wallet_src)
 

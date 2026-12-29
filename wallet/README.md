@@ -15,11 +15,16 @@ polls every 5s, balance every 30s, results cached, duplicate polls deduped.
 - `kat_lite_wallet.py` — GUI (Python 3 + Tkinter, no pip deps)
 - `miner.py` — real external miner: `getblocktemplate` → coinbase to your
   address → RandomX via ctypes `librandomx` → `submitblock`
-- `helper.mjs` — Node helper: wallet create/import/unlock, balance, activity,
-  sign+broadcast. Secrets pass on stdin only, never argv/logs.
+- `helper.mjs` — Node helper: wallet generate/create/import/unlock, balance,
+  activity, classified-UTXO fetch, sign-only (GUI broadcasts via local
+  katd). Secrets pass on stdin only, never argv/logs.
+- `wallet_core.py` — pure safety helpers: atomic 0600 vault IO + backup,
+  corrupt-vault hard error, Decimal amount parsing, new-password policy,
+  3-position seed confirmation, local-RPC/classification UTXO cross-check.
 - `lib/kat.mjs`, `lib/gateway.mjs`, `lib/bip39-english.txt` — clean-room
-  BIP39/32/86/340/341 signing, AES-GCM vault,
-  protected-UTXO exclusion, gateway broadcast).
+  BIP39/32/86/340/341 signing, AES-GCM vault, protected-UTXO exclusion
+  (inscription/rune/domain/rare-sat/push-envelope/unclassified,
+  classification evidence required — flag-stripped fails closed).
 - `assets/kat-emblem*.png` — panther emblem: top-bar logo, window icon,
   hicolor app icon, desktop shortcut + autostart `Icon=`.
 - `install-pi.sh` — installs `python3-tk`, `nodejs`, `librandomx-dev`;
@@ -27,8 +32,10 @@ polls every 5s, balance every 30s, results cached, duplicate polls deduped.
   autostart on desktop login.
 - `tests/test_miner.py` — offline miner tests (mock template, easy target).
 
-Local data in `~/.kat-lite-wallet/`: `vault.json` (AES-GCM, mode 600),
-`contacts.json`, `sent-log.json`.
+Local data in `~/.kat-lite-wallet/`: `vault.json` (AES-GCM, mode 600 from
+creation, atomic write + fsync; previous vault kept as `vault.json.bak`),
+`contacts.json`, `sent-log.json`. A corrupt vault is a hard error and is
+never overwritten by create/import.
 
 ## Install on a Pi
 Replace `<PI_USER>` / `<PI_IP>` with your Pi login and address. From your PC:
@@ -50,15 +57,23 @@ then view via VNC/TV. Wallet GUI autostarts on desktop login after install;
 katd autostarts via systemd.
 
 ## Use
-- **Overview** — create/import/unlock wallet (seed shown ONCE on create —
-  paper backup), copy receive address, balance/spendable/UTXOs via gateway,
-  recent activity.
-- **Send KAT** — pick a contact or paste `tkat1p…`, amount, fee rate
-  (default 1 Katoshi/vB, ~10 for fast), confirm, password to sign. Signs locally,
-  excludes protected inscription/rune UTXOs, broadcasts via gateway.
-  Before confirm/signing, Send fresh-probes all three gateways and
-  blocks with a named reason unless the primary agrees and both RAK
-  witnesses verify (fail-closed; see `gateways.py`).
+- **Overview** — create/import/unlock wallet. Create: seed shown ONCE,
+  "I've saved these" hides it, confirm exactly 3 random word positions,
+  then password (min 12 chars for a new wallet) — nothing is saved before
+  confirmation passes. Import entry is masked. Balance/UTXOs come from
+  the **local katd UTXO set** (`scantxoutset`); the gateway is only a
+  labeled fallback when katd is unreachable.
+- **Send KAT** — pick a contact or paste `tkat1p…`, amount (Decimal-parsed
+  to integer Katoshi), fee rate (default 1 Katoshi/vB, ~10 for fast),
+  confirm, password to sign. Spendable UTXOs = local katd UTXO set ∩
+  gateway-classified UTXOs with explicit classification evidence and no
+  protection flag (inscription/rune/domain/rare-sat/push-envelope/
+  unclassified excluded locally, fail-closed). Signs locally and
+  broadcasts via **local katd `sendrawtransaction`** — no gateway
+  broadcast fallback. Before confirm/signing, Send fresh-probes all three
+  gateways and blocks with a named reason unless the primary agrees and
+  both RAK witnesses verify (fail-closed witness gate retained; see
+  `gateways.py`).
 - **Transactions** — gateway address activity merged with the local sent log.
 - **Contacts** — local JSON address book; add/delete, double-click to send.
 - **Node** — local katd RPC (`127.0.0.1:19332`, cookie
@@ -99,8 +114,11 @@ every call (katd rewrites it each restart; stale cookie = 401, retried once
 with the fresh cookie). Do not restart katd again while it is loading.
 
 ## Honest limits
-- Balance/send/transactions use the gateway indexer (single operator);
-  node/miner use local katd RPC.
+- Balance and broadcast use local katd RPC. Send still depends on the
+  gateway for UTXO classification evidence and the witness gate: with
+  gateway1 down, balance works locally but sends block fail-closed
+  (honest label, no false success) — full redundancy is NOT claimed.
+  Transactions/activity still use the gateway indexer.
 - **Pi hashrate is low** (~5 H/s observed) — block odds vary with network
   difficulty. Hashrate shown is measured, never faked.
 - Consensus identity of reconstructed katd (premine, era bits) is still
@@ -119,5 +137,7 @@ bash -n install-pi.sh && node --check helper.mjs
 python3 tests/test_gateways.py  # mock gateway list, no network
 python3 tests/test_miner.py   # mock template; real RandomX if librandomx present
 python3 tests/test_rpc.py     # HTTP500 body parsing, cookie refresh, loading text
+python3 tests/test_wallet_core.py  # vault IO/corrupt/Decimal/confirm/cross-check
+node tests/test_coin_selection.mjs # rare/push/unclassified fail-closed
 echo '{"cmd":"create","password":"test-fixture-password"}' | node helper.mjs  # throwaway test wallet only
 ```
