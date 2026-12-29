@@ -555,7 +555,7 @@ export function selectCoins(utxos, { targetSat, feeSatFor, maxInputs = 100, dust
   }
   return { ok: false, code: 'INSUFFICIENT', inputs: [], inSum: spendableSat, spendableSat,
     excludedProtected: exP, excludedDescendant: exD,
-    detail: `INSUFFICIENT — spendable ${spendableSat} sat after excluding ${exP.count} protected UTXO(s) (${exP.sat} sat) and ${exD.count} too-deep UTXO(s). Nothing signed.` };
+    detail: `INSUFFICIENT — spendable ${spendableSat} Katoshi after excluding ${exP.count} protected UTXO(s) (${exP.sat} Katoshi) and ${exD.count} too-deep UTXO(s). Nothing signed.` };
 }
 
 // ---------- CSV ----------

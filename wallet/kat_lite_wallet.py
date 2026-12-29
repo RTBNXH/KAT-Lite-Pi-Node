@@ -26,6 +26,7 @@ import tkinter as tk
 from tkinter import ttk, messagebox, simpledialog
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import gateways as gateways_mod
 import miner as miner_mod
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -78,7 +79,8 @@ def _rpc_once(method, params, timeout):
     body = json.dumps({"jsonrpc": "1.0", "id": "kat-lite",
                        "method": method, "params": params or []}).encode()
     req = urllib.request.Request(RPC_URL, data=body, headers={
-        "Content-Type": "text/plain", "Authorization": "Basic " + auth})
+        "Content-Type": "text/plain", "Authorization": "Basic " + auth,
+        "User-Agent": gateways_mod.USER_AGENT})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
             raw = r.read()
@@ -208,6 +210,7 @@ class App(tk.Tk):
 
         self.after(100, self._drain_events)
         self.after(300, self._poll_node)
+        self.after(600, self._poll_gateways)
         self.after(30000, self._poll_balance)
         self.after(1000, self._tick_clock)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -417,6 +420,24 @@ class App(tk.Tk):
                 self._on_balance)
         self.after(30000, self._poll_balance)
 
+    def _poll_gateways(self):
+        # Cross-check of gateway1/2/3 (30s, worker thread) for display;
+        # send() additionally re-probes fresh and blocks unless
+        # value_transfer_authorized (Phase A gate, see gateways.py).
+        # Never changes which gateway balance/send uses.
+        self._run_async("gateways", lambda: gateways_mod.probe_all(),
+                        self._on_gateways)
+        self.after(30000, self._poll_gateways)
+
+    def _on_gateways(self, state):
+        if not hasattr(self, "gateways_var"):
+            return
+        self.gateways_var.set(gateways_mod.format_list(state))
+        warn = (state.get("state") in ("disagree", "down", "primary-down",
+                                       "single-source")
+                or not state.get("value_transfer_authorized"))
+        self.gateways_label.configure(fg=RED if warn else MUTED)
+
     def _on_balance(self, r):
         if r.get("ok"):
             self.balance_cache = r
@@ -568,7 +589,7 @@ class App(tk.Tk):
         self.send_to = ttk.Entry(grid, width=64); self.send_to.grid(row=1, column=1, pady=4)
         tk.Label(grid, text="Amount (KAT):", bg=PANEL, fg=TEXT, font=(FONT, 10)).grid(row=2, column=0, sticky="e", pady=4)
         self.send_amt = ttk.Entry(grid, width=22); self.send_amt.grid(row=2, column=1, sticky="w", pady=4)
-        tk.Label(grid, text="Fee rate (sat/vB):", bg=PANEL, fg=TEXT, font=(FONT, 10)).grid(row=3, column=0, sticky="e", pady=4)
+        tk.Label(grid, text="Fee rate (Katoshi/vB):", bg=PANEL, fg=TEXT, font=(FONT, 10)).grid(row=3, column=0, sticky="e", pady=4)
         self.send_fee = ttk.Entry(grid, width=22); self.send_fee.insert(0, "1")
         self.send_fee.grid(row=3, column=1, sticky="w", pady=4)
         ttk.Button(f, text="Send KAT", style="Accent.TButton",
@@ -598,9 +619,35 @@ class App(tk.Tk):
         except Exception as e:
             messagebox.showerror("Send", f"Bad destination: {e}"); return
         if amount_sat < 330:
-            messagebox.showerror("Send", "Minimum 0.00000330 KAT (330 sat)."); return
+            messagebox.showerror("Send", "Minimum 0.00000330 KAT (330 Katoshi)."); return
+        # Phase A value-transfer gate (KAT-2026-011/022): fresh probe
+        # (never the 30s poll cache); block unless the primary agrees
+        # and every RAK witness is VERIFIED + bound to its status.
+        # Fetch failure / malformed / stale / disagreement / UNVERIFIED
+        # all fail closed with the named reason. Worker thread: the UI
+        # does not freeze on gateway timeouts.
+        self.send_result.set("Checking gateways before send…")
+        started = self._run_async(
+            "send-gate", lambda: gateways_mod.probe_all(),
+            lambda state: self._send_after_gate(state, vault, dest,
+                                                amount_sat, fee_rate))
+        if not started:
+            self.send_result.set("Gateway check already running — wait, then retry Send.")
+
+    def _send_after_gate(self, state, vault, dest, amount_sat, fee_rate):
+        if not isinstance(state, dict) or not state.get("value_transfer_authorized"):
+            reason = (state.get("value_transfer_block_reason")
+                      if isinstance(state, dict) else None) \
+                or (state.get("error") if isinstance(state, dict) else None) \
+                or "gateway state unverified"
+            self.send_result.set("❌ Send blocked: " + str(reason))
+            messagebox.showerror(
+                "Send blocked",
+                "Value transfer blocked (fail-closed):\n" + str(reason)
+                + "\n\nNo transaction was signed or broadcast.")
+            return
         if not messagebox.askyesno("Confirm send (TESTNET)",
-                f"Send {amount_sat/1e8:.8f} KAT\nto {dest}\nfee rate {fee_rate} sat/vB?\n\n"
+                f"Send {amount_sat/1e8:.8f} KAT\nto {dest}\nfee rate {fee_rate} Katoshi/vB?\n\n"
                 "This broadcasts a real testnet transaction."):
             return
         pw = self._ask_password("Sign send")
@@ -609,8 +656,8 @@ class App(tk.Tk):
         self.send_result.set("Signing + broadcasting…")
         def done(r):
             if r.get("ok"):
-                self.send_result.set(f"✅ Sent. txid: {r['txid']}\nfee {r['feeSat']} sat · "
-                                     f"change {r['changeSat']} sat · vsize {r['vsize']}")
+                self.send_result.set(f"✅ Sent. txid: {r['txid']}\nfee {r['feeSat']} Katoshi · "
+                                     f"change {r['changeSat']} Katoshi · vsize {r['vsize']}")
                 self.sent_log.insert(0, {"txid": r["txid"], "to": dest,
                     "amountSat": amount_sat, "feeSat": r["feeSat"],
                     "time": int(time.time()), "direction": "sent (local log)"})
@@ -748,6 +795,12 @@ class App(tk.Tk):
         self.node_text = tk.Text(f, height=15, wrap="word", font=(FONT, 10),
                                  bg="#fafbfc", fg=TEXT, relief="flat")
         self.node_text.pack(fill="both", expand=True, padx=18, pady=8)
+        self.gateways_var = tk.StringVar(
+            value="Gateways (testnet only): checking gateway1/2/3…")
+        self.gateways_label = tk.Label(
+            f, textvariable=self.gateways_var, bg=PANEL, fg=MUTED,
+            font=(FONT, 9), justify="left", anchor="w", wraplength=900)
+        self.gateways_label.pack(anchor="w", padx=18, pady=(0, 6))
         row = tk.Frame(f, bg=PANEL); row.pack(anchor="w", padx=18, pady=6)
         for label, action in [("Start katd", "start"), ("Stop katd", "stop"),
                               ("Restart katd", "restart")]:
