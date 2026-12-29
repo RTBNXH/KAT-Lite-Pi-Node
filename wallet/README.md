@@ -56,15 +56,19 @@ katd autostarts via systemd.
 - **Send KAT** — pick a contact or paste `tkat1p…`, amount, fee rate
   (default 1 Katoshi/vB, ~10 for fast), confirm, password to sign. Signs locally,
   excludes protected inscription/rune UTXOs, broadcasts via gateway.
+  Before confirm/signing, Send fresh-probes all three gateways and
+  blocks with a named reason unless the primary agrees and both RAK
+  witnesses verify (fail-closed; see `gateways.py`).
 - **Transactions** — gateway address activity merged with the local sent log.
 - **Contacts** — local JSON address book; add/delete, double-click to send.
 - **Node** — local katd RPC (`127.0.0.1:19332`, cookie
   `~/.kat/testnet3/.cookie`): blocks/headers/peers/difficulty, systemd
   enabled/active, Start/Stop/Restart (`pkexec systemctl … katd`).
-  Node panel also shows a display-only gateway list (gateway1 AWS
-  primary unsigned, gateway2/3 RAK Pi witnesses, degraded parity) with
-  height/peers/indexer lag/source and a disagreement warning; it never
-  changes the balance/send gateway. Amounts display in KAT/Katoshi
+  Node panel also shows a gateway list (gateway1 AWS primary unsigned,
+  gateway2/3 RAK Pi witnesses, degraded parity) with
+  height/peers/indexer lag/source, witness VERIFIED/UNVERIFIED state, a
+  disagreement warning, and the value-transfer AUTHORIZED/BLOCKED line
+  that gates Send; it never changes which gateway balance/send uses. Amounts display in KAT/Katoshi
   (1 KAT = 100,000,000 Katoshi; fee rate Katoshi/vB).
 - **Miner** — threads 1–4, measured hashrate/hashes/blocks, log console.
   Coinbase (12.375 KAT subsidy + fees) pays your wallet address; matures
