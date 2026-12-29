@@ -143,8 +143,85 @@ def test_scantxoutset_and_crosscheck():
     print("scantxoutset + cross-check OK")
 
 
+def test_tx_history_and_layout():
+    # KAT-2026-064 regression fixture: live gateway shape (deltaSat,
+    # label, coinbase, NO time) — coinbase/faucet/send/receive.
+    tip = 4735
+    raw = [
+        {"txid": "aa" * 32, "height": 4700, "confirmations": 36,
+         "type": "coinbase", "label": "Coinbase", "receivedSat": 1237500000,
+         "sentSat": 0, "deltaSat": 1237500000, "coinbase": True},
+        {"txid": "bb" * 32, "height": 4600, "confirmations": 136,
+         "type": "coinbase", "label": "Coinbase", "receivedSat": 1237500000,
+         "sentSat": 0, "deltaSat": 1237500000, "coinbase": True},
+        {"txid": "cc" * 32, "height": 4650, "confirmations": 86,
+         "type": "transfer",
+         "label": "Received 10 KAT (possible faucet claim — sender not verified)",
+         "receivedSat": 1000000000, "sentSat": 0, "deltaSat": 1000000000,
+         "coinbase": False},
+        {"txid": "dd" * 32, "height": 4720, "confirmations": 16,
+         "type": "transfer", "label": "Transfer",
+         "receivedSat": 5198986000, "sentSat": 5199988000,
+         "deltaSat": -1002000, "coinbase": False},
+        {"txid": "ee" * 32, "height": 4710, "confirmations": 26,
+         "type": "transfer", "label": "Received",
+         "receivedSat": 89991500, "sentSat": 0, "deltaSat": 89991500,
+         "coinbase": False},
+    ]
+    items = wc.normalize_activity(raw)
+    assert [i["kind"] for i in items] == \
+        ["coinbase", "coinbase", "faucet", "sent", "received"]
+    assert all(i["amountSat"] is not None for i in items)
+    # local katd block time first; one height fails -> gateway labeled
+    def block_time(h):
+        if h == 4650:
+            raise RuntimeError("pruned")
+        return 1798181892 + h
+    wc.enrich_times(items, block_time_fn=block_time)
+    wc.enrich_times(items, tx_time_fn=lambda t: 1798181892)
+    rows = wc.build_tx_rows(items, [], tip)
+    by_txid = {r[4]: r for r in rows}
+    assert "immature 36/100 conf" in by_txid["aa" * 32][1]
+    assert by_txid["bb" * 32][1].endswith("mature")
+    assert by_txid["aa" * 32][2] == "+12.37500000 KAT (+1,237,500,000 Katoshi)"
+    assert by_txid["dd" * 32][2].startswith("-0.01002000 KAT (-1,002,000 Katoshi)")
+    assert by_txid["cc" * 32][1].startswith("Faucet (possible")
+    assert by_txid["cc" * 32][0].endswith("(gateway)")  # labeled fallback
+    assert "(gateway)" not in by_txid["aa" * 32][0]     # local katd time
+    assert all("—" != r[0] and "—" != r[2] for r in rows)  # no blank dashes
+    assert rows[0][3] == 4720  # newest first
+    # local scantxoutset-only coinbase row (gateway missed it)
+    merged = wc.merge_local_utxo_rows(items, [
+        {"txid": "ff" * 32, "vout": 0, "valueSat": 1237500000,
+         "height": 4735, "coinbase": True}])
+    wc.enrich_times(merged, block_time_fn=lambda h: 1798181892 + h)
+    top = wc.build_tx_rows(merged, [], tip)[0]
+    assert top[3] == 4735 and "immature 1/100 conf" in top[1], top
+    # unconfirmed local sent-log leads, signed, named (not dashed)
+    sent = [{"txid": "99" * 32, "amountSat": 50000000, "time": 1798181892}]
+    first = wc.build_tx_rows(items, sent, tip)[0]
+    assert first[1].startswith("Sent · unconfirmed")
+    assert first[2].startswith("-0.50000000 KAT")
+    assert wc.format_signed_amount(None) == "amount unknown"
+    assert wc.format_block_time(None) == "time unknown"
+    # KAT-2026-065 layout at Pi sizes: window fits screen, balance
+    # stacks + font steps down before clipping, full balance fits.
+    for sw, sh in [(800, 480), (1024, 600), (1280, 720), (1920, 1080)]:
+        w, h, mw, mh = wc.window_size(sw, sh)
+        assert w <= sw and h <= sh and mw <= w and mh <= h, (sw, sh)
+    assert wc.topbar_layout(800)["stacked"] is True
+    assert wc.topbar_layout(1280)["stacked"] is False
+    for width in (640, 800, 900, 1024, 1280):
+        lay = wc.topbar_layout(width)
+        # ~0.62*font px/char bold; "109.00000180 KAT" is 16 chars
+        assert lay["balance_wrap"] >= 16 * 0.62 * lay["balance_font"], width
+        assert lay["address_wrap"] >= 240
+    print("tx history (064) + layout (065) OK")
+
+
 if __name__ == "__main__":
     test_vault_io()
     test_amounts_password_confirm()
     test_scantxoutset_and_crosscheck()
+    test_tx_history_and_layout()
     print("ALL WALLET CORE TESTS PASS")

@@ -25,6 +25,7 @@ import json
 import os
 import re
 import secrets
+import time as _time
 from decimal import Decimal, InvalidOperation
 
 SAT_PER_KAT = 100_000_000
@@ -317,3 +318,271 @@ def spendable_local_utxos(local_utxos, classified_utxos, chain_height=None):
             merged["confirmations"] = max(0, chain_height - local["height"] + 1)
         spendable.append(merged)
     return spendable, excluded
+
+
+# ---------- transaction history (KAT-2026-064) ----------
+# Live gateway /address activity shape (verified 2026-12-29):
+#   {txid, height, confirmations, type, label, receivedSat, sentSat,
+#    deltaSat, coinbase}  — NO time field, amount is deltaSat.
+# The old helper mapped amountSat/time names that do not exist, so the
+# Pi wallet showed "—" for every Time and Amount. Block time comes
+# from local katd first (getblockhash -> getblock.time, cached by
+# height in the GUI); the gateway /tx blockTime is a labeled fallback.
+# scantxoutset has no timestamps and only sees unspent outputs, so it
+# can add coinbase/receive rows (height+amount+coinbase flag) but can
+# never supply history times or spent sends on its own.
+
+COINBASE_MATURITY_CONF = 100
+
+
+def _int_or_none(v):
+    return v if isinstance(v, int) and not isinstance(v, bool) else None
+
+
+def normalize_activity(raw_items):
+    """Gateway activity items -> canonical history dicts.
+
+    Accepts both the live shape (deltaSat/receivedSat/sentSat/label/
+    coinbase) and the helper's older names (amountSat/direction/time)
+    so a gateway rename degrades to labels, never blank dashes.
+    Malformed entries are skipped, never guessed."""
+    items = []
+    for a in raw_items or []:
+        if not isinstance(a, dict):
+            continue
+        txid = a.get("txid") or a.get("hash") or a.get("id") or ""
+        if not isinstance(txid, str) or not txid:
+            continue
+        amount = None
+        for key in ("deltaSat", "amountSat", "netSat", "valueSat"):
+            amount = _int_or_none(a.get(key))
+            if amount is not None:
+                break
+        if amount is None and _int_or_none(a.get("receivedSat")) is not None \
+                and _int_or_none(a.get("sentSat")) is not None:
+            amount = a["receivedSat"] - a["sentSat"]
+        label = a.get("label") if isinstance(a.get("label"), str) else ""
+        kind_raw = str(a.get("type") or a.get("direction") or "").lower()
+        coinbase = a.get("coinbase") is True or kind_raw == "coinbase"
+        if coinbase:
+            kind = "coinbase"
+        elif "faucet" in label.lower() or kind_raw == "faucet":
+            kind = "faucet"
+        elif amount is not None and amount > 0:
+            kind = "received"
+        elif amount is not None and amount < 0:
+            kind = "sent"
+        elif amount == 0:
+            kind = "self"
+        else:
+            kind = kind_raw or "transfer"
+        items.append({
+            "txid": txid,
+            "height": _int_or_none(a.get("height", a.get("blockHeight"))),
+            "confirmations": _int_or_none(a.get("confirmations")),
+            "time": _int_or_none(a.get("time", a.get("timestamp",
+                                                     a.get("blockTime")))),
+            "timeSource": a.get("timeSource") if a.get("time") else None,
+            "amountSat": amount,
+            "receivedSat": _int_or_none(a.get("receivedSat")),
+            "sentSat": _int_or_none(a.get("sentSat")),
+            "coinbase": coinbase,
+            "kind": kind,
+            "label": label,
+            "source": a.get("source") or "gateway",
+        })
+    return items
+
+
+def confirmations_for(item, tip_height):
+    conf = _int_or_none(item.get("confirmations"))
+    if conf is not None:
+        return conf
+    h, tip = _int_or_none(item.get("height")), _int_or_none(tip_height)
+    if h is not None and tip is not None and tip >= h:
+        return tip - h + 1
+    return None
+
+
+def coinbase_status(item, tip_height=None):
+    """'mature' / 'immature N/100 conf' / 'maturity unknown'."""
+    conf = confirmations_for(item, tip_height)
+    if conf is None:
+        return "maturity unknown"
+    if conf >= COINBASE_MATURITY_CONF:
+        return "mature"
+    return "immature %d/%d conf" % (conf, COINBASE_MATURITY_CONF)
+
+
+def format_signed_amount(amount_sat):
+    """+12.37500000 KAT (+1,237,500,000 Katoshi); sign always shown.
+    Unknown amount is a named label, never a bare dash."""
+    sat = _int_or_none(amount_sat)
+    if sat is None:
+        return "amount unknown"
+    sign = "+" if sat >= 0 else "-"
+    mag = abs(sat)
+    return "%s%d.%08d KAT (%s%s Katoshi)" % (
+        sign, mag // SAT_PER_KAT, mag % SAT_PER_KAT,
+        sign, format(mag, ","))
+
+
+def format_block_time(ts, time_source=None):
+    """Block timestamp in the Pi's local timezone (with zone abbrev).
+    Gateway-sourced times are labeled; unknown is named, not dashed."""
+    t = _int_or_none(ts)
+    if t is None or t <= 0:
+        return "time unknown"
+    try:
+        text = _time.strftime("%d %b %Y %H:%M %Z", _time.localtime(t))
+    except (OverflowError, OSError, ValueError):
+        return "time unknown"
+    if time_source == "gateway":
+        text += " (gateway)"
+    return text
+
+
+def enrich_times(items, block_time_fn=None, tx_time_fn=None):
+    """Fill missing item times in place. Local RPC block time by
+    height first (block_time_fn), gateway /tx blockTime second
+    (tx_time_fn, labeled). Per-item failures leave 'time unknown';
+    one bad height never blanks the rest. Returns items."""
+    cache = {}
+    for item in items:
+        if _int_or_none(item.get("time")):
+            continue
+        h = _int_or_none(item.get("height"))
+        if block_time_fn is not None and h is not None:
+            if h not in cache:
+                try:
+                    cache[h] = _int_or_none(block_time_fn(h))
+                except Exception:
+                    cache[h] = None
+            if cache[h]:
+                item["time"], item["timeSource"] = cache[h], "local katd"
+                continue
+        if tx_time_fn is not None:
+            try:
+                t = _int_or_none(tx_time_fn(item["txid"]))
+            except Exception:
+                t = None
+            if t:
+                item["time"], item["timeSource"] = t, "gateway"
+    return items
+
+
+def merge_local_utxo_rows(items, local_utxos):
+    """Add rows for local scantxoutset UTXOs the gateway activity
+    missed (e.g. fresh coinbase) and mark coinbase on matches.
+    Amount is the UTXO value (+); grouped per txid. Local rows are
+    labeled source='local katd'. Returns items (new list)."""
+    by_txid = {i["txid"]: i for i in items}
+    grouped = {}
+    for u in local_utxos or []:
+        if not isinstance(u, dict) or not isinstance(u.get("txid"), str):
+            continue
+        if u["txid"] in by_txid:
+            if u.get("coinbase"):
+                by_txid[u["txid"]]["coinbase"] = True
+                by_txid[u["txid"]]["kind"] = "coinbase"
+            continue
+        g = grouped.setdefault(u["txid"], {
+            "txid": u["txid"], "height": _int_or_none(u.get("height")),
+            "confirmations": None, "time": None, "timeSource": None,
+            "amountSat": 0, "receivedSat": None, "sentSat": None,
+            "coinbase": False, "kind": "received", "label": "",
+            "source": "local katd"})
+        g["amountSat"] += _int_or_none(u.get("valueSat")) or 0
+        if u.get("coinbase"):
+            g["coinbase"], g["kind"] = True, "coinbase"
+        if g["height"] is None:
+            g["height"] = _int_or_none(u.get("height"))
+    return items + list(grouped.values())
+
+
+_KIND_TEXT = {"coinbase": "Coinbase (mined)", "faucet": "Faucet",
+              "received": "Received", "sent": "Sent",
+              "self": "Self-transfer", "transfer": "Transfer"}
+
+
+def tx_type_text(item, tip_height=None):
+    kind = item.get("kind") or "transfer"
+    text = _KIND_TEXT.get(kind, kind.capitalize())
+    if kind == "coinbase":
+        text += " · " + coinbase_status(item, tip_height)
+    elif kind == "faucet" and "possible" in (item.get("label") or ""):
+        text += " (possible, sender not verified)"
+    conf = confirmations_for(item, tip_height)
+    if item.get("height") is None and conf in (None, 0):
+        text += " · unconfirmed"
+    return text
+
+
+def build_tx_rows(items, sent_log=None, tip_height=None):
+    """(time, type, amount, height, txid) rows, newest first.
+    Unconfirmed local sent-log entries lead; gateway/local rows sort
+    by height desc. No bare dashes where data exists; genuinely
+    missing data gets a named label ('time unknown', 'unconfirmed')."""
+    seen = {i["txid"] for i in items}
+    rows = []
+    for s in sent_log or []:
+        if not isinstance(s, dict) or s.get("txid") in seen:
+            continue
+        amt = _int_or_none(s.get("amountSat"))
+        rows.append((format_block_time(s.get("time"), "local log"),
+                     "Sent · unconfirmed (local log)",
+                     format_signed_amount(-amt if amt is not None else None),
+                     "unconfirmed", s.get("txid") or ""))
+    ordered = sorted(items, key=lambda i: (
+        _int_or_none(i.get("height")) is not None,
+        _int_or_none(i.get("height")) or 0), reverse=True)
+    for item in ordered:
+        h = _int_or_none(item.get("height"))
+        rows.append((
+            format_block_time(item.get("time"), item.get("timeSource")),
+            tx_type_text(item, tip_height),
+            format_signed_amount(item.get("amountSat")),
+            h if h is not None else "unconfirmed",
+            item["txid"]))
+    return rows
+
+
+# ---------- responsive layout (KAT-2026-065) ----------
+# Pi photo: top balance clipped both sides (".09...KA" for
+# 109.00000180 KAT), address+balance clutter, resize/fullscreen cut
+# off. Root: fixed 980x640/min 860x560 + pack() top bar with a
+# 62-char bold address and 18pt balance and no wrap/shrink — Tk pack
+# clips both ends when the window is narrower than requested.
+# Pure decisions here; the GUI applies them on <Configure>.
+TOPBAR_STACK_WIDTH = 900    # below this, balance stacks under address
+SIDEBAR_NARROW_WIDTH = 900
+
+
+def window_size(screen_w, screen_h):
+    """(width, height, min_w, min_h) fitting the actual Pi screen:
+    never larger than the screen (fullscreen/taskbar safe), min size
+    small enough for 800x480-class displays."""
+    sw = screen_w if _int_or_none(screen_w) and screen_w > 0 else 1024
+    sh = screen_h if _int_or_none(screen_h) and screen_h > 0 else 600
+    width = max(640, min(1180, sw - 24))
+    height = max(440, min(760, sh - 64))
+    min_w = max(560, min(720, sw - 16))
+    min_h = max(400, min(480, sh - 32))
+    return width, height, min(min_w, width), min(min_h, height)
+
+
+def topbar_layout(width):
+    """Stack/wrap/font decisions for a top-bar width in px.
+    Balance font steps down before anything can clip; the full
+    '109.00000180 KAT' (16 chars) fits at every step."""
+    w = width if _int_or_none(width) and width > 0 else 1024
+    if w < TOPBAR_STACK_WIDTH:
+        return {"stacked": True, "balance_font": 15,
+                "address_wrap": max(240, w - 120),
+                "balance_wrap": max(240, w - 120),
+                "sidebar_width": 132}
+    return {"stacked": False,
+            "balance_font": 16 if w < 1120 else 18,
+            "address_wrap": max(300, w - 430),
+            "balance_wrap": 340,
+            "sidebar_width": 170}
