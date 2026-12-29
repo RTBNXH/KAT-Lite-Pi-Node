@@ -54,13 +54,18 @@ katd autostarts via systemd.
   paper backup), copy receive address, balance/spendable/UTXOs via gateway,
   recent activity.
 - **Send KAT** — pick a contact or paste `tkat1p…`, amount, fee rate
-  (default 1 sat/vB, ~10 for fast), confirm, password to sign. Signs locally,
+  (default 1 Katoshi/vB, ~10 for fast), confirm, password to sign. Signs locally,
   excludes protected inscription/rune UTXOs, broadcasts via gateway.
 - **Transactions** — gateway address activity merged with the local sent log.
 - **Contacts** — local JSON address book; add/delete, double-click to send.
 - **Node** — local katd RPC (`127.0.0.1:19332`, cookie
   `~/.kat/testnet3/.cookie`): blocks/headers/peers/difficulty, systemd
   enabled/active, Start/Stop/Restart (`pkexec systemctl … katd`).
+  Node panel also shows a display-only gateway list (gateway1 AWS
+  primary unsigned, gateway2/3 RAK Pi witnesses, degraded parity) with
+  height/peers/indexer lag/source and a disagreement warning; it never
+  changes the balance/send gateway. Amounts display in KAT/Katoshi
+  (1 KAT = 100,000,000 Katoshi; fee rate Katoshi/vB).
 - **Miner** — threads 1–4, measured hashrate/hashes/blocks, log console.
   Coinbase (12.375 KAT subsidy + fees) pays your wallet address; matures
   after 100 blocks.
@@ -99,7 +104,7 @@ with the fresh cookie). Do not restart katd again while it is loading.
   are proven against the live chain.
 - Single address per wallet (BIP86 account 0 index 0), no
   inscription/rune sending (protected UTXOs excluded, never spent),
-  no fee estimation beyond typed sat/vB.
+  no fee estimation beyond typed Katoshi/vB.
 - Losing seed + password = losing the wallet. Testnet coins only.
 
 ## Offline tests (no network, no broadcast)
@@ -107,6 +112,7 @@ with the fresh cookie). Do not restart katd again while it is loading.
 cd ~/kat-pi-wallet
 python3 -m py_compile kat_lite_wallet.py miner.py
 bash -n install-pi.sh && node --check helper.mjs
+python3 tests/test_gateways.py  # mock gateway list, no network
 python3 tests/test_miner.py   # mock template; real RandomX if librandomx present
 python3 tests/test_rpc.py     # HTTP500 body parsing, cookie refresh, loading text
 echo '{"cmd":"create","password":"test-fixture-password"}' | node helper.mjs  # throwaway test wallet only
