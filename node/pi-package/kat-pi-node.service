@@ -1,0 +1,24 @@
+# KAT Lite Pi Node — systemd unit (template)
+# install.sh replaces @USER@ and @HOME@ with your Pi user and home
+# directory, then installs this as /etc/systemd/system/kat-pi-node.service
+#
+# What it does: starts the KAT testnet node at boot (even before anyone
+# logs in — that's how the node comes back by itself after a power cut),
+# and restarts it automatically if it ever stops.
+
+[Unit]
+Description=KAT Lite Pi Node (testnet)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=@USER@
+ExecStart=@HOME@/kat-pi-node/bin/katd -datadir=@HOME@/kat-node -conf=@HOME@/kat-node/kat.conf -daemon=0
+Restart=always
+RestartSec=10
+# Give the node a clean shutdown window on poweroff/reboot.
+TimeoutStopSec=120
+
+[Install]
+WantedBy=multi-user.target
